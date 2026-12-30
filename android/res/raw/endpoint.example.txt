@@ -1,0 +1,2 @@
+# Local configuration examples (copy without .example suffix; real files are gitignored)
+https://YOUR_LAN_HOST:8766

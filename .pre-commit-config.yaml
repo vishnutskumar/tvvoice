@@ -1,0 +1,33 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=5000"]
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.4
+    hooks:
+      - id: ruff
+        args: ["--fix"]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: ktlint
+        name: Lint Kotlin sources with ktlint
+        entry: ktlint
+        language: system
+        types: [kotlin]
+
+      - id: check-no-pii
+        name: Reject personal paths and private home LAN IPs
+        entry: python3 scripts/check_no_pii.py
+        language: system
+        types: [text]

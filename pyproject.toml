@@ -1,0 +1,46 @@
+[project]
+name = "tvvoice"
+version = "0.2.0"
+description = "Local-wake far-field Android TV Voice Assistant with multi-orchestrator support"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+exclude = [
+    ".git",
+    ".venv",
+    "android",
+    "android-15",
+    "mww_android/pymicro-features",
+    "mww_android/litert",
+    "sherpa-kws",
+    "tinyasr-jni",
+    "wake",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"server/tests/*.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "audio_dsp",
+    "capabilities",
+    "catalog",
+    "dialogue",
+    "dpad",
+    "indic_tv",
+    "orchestrators",
+    "planner",
+    "relay",
+    "remote_v2",
+    "router",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

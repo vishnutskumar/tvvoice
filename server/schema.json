@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tool", "value", "target_app", "x", "y", "node_index", "keys"],
+  "properties": {
+    "tool": {
+      "type": "string",
+      "enum": [
+        "app",
+        "app_search",
+        "youtube_video",
+        "nuvio_movie",
+        "nuvio_series",
+        "control",
+        "screen_select",
+        "clarify",
+        "none"
+      ]
+    },
+    "value": {
+      "type": "string"
+    },
+    "target_app": {
+      "type": ["string", "null"]
+    },
+    "x": {
+      "type": ["integer", "null"]
+    },
+    "y": {
+      "type": ["integer", "null"]
+    },
+    "node_index": {
+      "type": ["integer", "null"]
+    },
+    "keys": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string",
+        "enum": ["up", "down", "left", "right", "enter", "back"]
+      }
+    }
+  }
+}
