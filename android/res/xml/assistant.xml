@@ -1,0 +1,4 @@
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+ android:sessionService="local.tvvoice.Sessions"
+ android:recognitionService="local.tvvoice.Recognizer"
+ android:supportsAssist="true" android:supportsLaunchVoiceAssistFromKeyguard="false"/>

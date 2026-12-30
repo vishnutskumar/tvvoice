@@ -1,0 +1,378 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect relevant changes
+    runs-on: ubuntu-latest
+    outputs:
+      prek: ${{ steps.filter.outputs.prek }}
+      python: ${{ steps.filter.outputs.python }}
+      kotlin: ${{ steps.filter.outputs.kotlin }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - name: Checkout (minimal history for diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Compute changed path scopes
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+            CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD~1 HEAD)"
+          else
+            # Initial commit on a new branch: run all checks.
+            CHANGED="$(git ls-files)"
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$CHANGED"
+
+          has_match() {
+            printf '%s\n' "$CHANGED" | grep -Eq "$1"
+          }
+
+          if [ -n "$CHANGED" ]; then echo "prek=true" >> "$GITHUB_OUTPUT"; else echo "prek=false" >> "$GITHUB_OUTPUT"; fi
+          if has_match '^(server/|scripts/|pyproject\.toml|\.github/workflows/ci\.yml)'; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+          if has_match '^(android/|e2e-kotlin/|\.github/workflows/ci\.yml)'; then
+            echo "kotlin=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "kotlin=false" >> "$GITHUB_OUTPUT"
+          fi
+          if has_match '^(android/|\.github/workflows/ci\.yml)'; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  prek:
+    name: Prek linters & guards
+    needs: changes
+    if: needs.changes.outputs.prek == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv (cached)
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Java for ktlint
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache prek environments and ktlint binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/prek
+            ~/.local/bin/ktlint
+          key: prek-ktlint-v1-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml', '.editorconfig') }}
+          restore-keys: |
+            prek-ktlint-v1-${{ runner.os }}-
+
+      - name: Install prek and ktlint (cache-aware)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv tool install prek
+          mkdir -p "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/bin/ktlint" ]; then
+            curl -sSfL https://github.com/pinterest/ktlint/releases/download/2.0.0/ktlint \
+              -o "$HOME/.local/bin/ktlint"
+            chmod +x "$HOME/.local/bin/ktlint"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run prek on all files
+        run: prek run --all-files
+
+  python-tests:
+    name: Python backend & orchestrator tests
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv (cached)
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Run Python unit & integration tests
+        working-directory: server
+        run: uv run --with numpy python3 -m unittest discover -s tests -v
+
+  kotlin-replay-tests:
+    name: Kotlin DSP & pipeline replay E2E
+    needs: changes
+    if: needs.changes.outputs.kotlin == 'true'
+    runs-on: ubuntu-latest
+    env:
+      KOTLIN_VERSION: "2.1.20"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Kotlin compiler
+        id: kotlin-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/kotlinc
+          key: kotlinc-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+
+      - name: Install Kotlin compiler (cache-aware)
+        if: steps.kotlin-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+            -o /tmp/kotlinc.zip
+          mkdir -p "$HOME/.local"
+          unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
+          rm -f /tmp/kotlinc.zip
+
+      - name: Compile production Kotlin DSP classes, run replay E2E, and verify zero-Intrinsics bytecode
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/kotlinc/bin:$PATH"
+          mkdir -p /tmp/kt_e2e
+          kotlinc \
+            -jvm-target 1.8 \
+            -no-reflect \
+            -Xno-param-assertions \
+            -Xno-call-assertions \
+            -Xno-receiver-assertions \
+            -d /tmp/kt_e2e \
+            android/AudioFrontend.kt \
+            android/AudioTimeline.kt \
+            android/FloatDecimator.kt \
+            android/ContinuousHandoffBuffer.kt \
+            android/WakeDecisionPolicy.kt \
+            android/SmartEndpointDetector.kt \
+            android/MicroWakeNative.kt \
+            e2e-kotlin/WavReader.kt \
+            e2e-kotlin/ProductionPipelineReplayTest.kt
+
+          java -cp "/tmp/kt_e2e:$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
+            local.tvvoice.ProductionPipelineReplayTest
+
+          # Bytecode performance & JNI binary-contract invariants
+          INTRINSICS_COUNT="$(javap -c /tmp/kt_e2e/local/tvvoice/FloatDecimator.class /tmp/kt_e2e/local/tvvoice/AudioFrontend.class | grep -c Intrinsics || true)"
+          test "$INTRINSICS_COUNT" -eq 0
+          javap -p -s /tmp/kt_e2e/local/tvvoice/MicroWakeNative.class | grep -q 'nativeFeed(long, byte\[\], int, int, float\[\], int\[\])'
+
+  android-kotlin-build:
+    name: Android 35 Kotlin compilation & release DEX check
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    env:
+      KOTLIN_VERSION: "2.1.20"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Kotlin compiler & Vosk/JNA compile stubs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/kotlinc
+            ~/.cache/tvvoice-android-deps
+          key: android-kt-deps-v1-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+
+      - name: Prepare Kotlin compiler & Vosk/JNA compile dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/kotlinc/bin/kotlinc" ]; then
+            curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+              -o /tmp/kotlinc.zip
+            mkdir -p "$HOME/.local"
+            unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
+            rm -f /tmp/kotlinc.zip
+          fi
+          mkdir -p "$HOME/.cache/tvvoice-android-deps"
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/vosk.jar" ]; then
+            curl -sSfL "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.aar" \
+              -o /tmp/vosk.aar
+            unzip -p /tmp/vosk.aar classes.jar > "$HOME/.cache/tvvoice-android-deps/vosk.jar"
+            rm -f /tmp/vosk.aar
+          fi
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/jna.jar" ]; then
+            curl -sSfL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar" \
+              -o "$HOME/.cache/tvvoice-android-deps/jna.jar"
+          fi
+
+      - name: Compile all Android Kotlin sources and verify release DEX with D8
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/kotlinc/bin:$PATH"
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_JAR="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
+          D8_BIN="$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -n 1)"
+          echo "Using SDK: $SDK_JAR and D8: $D8_BIN"
+
+          mkdir -p /tmp/android_classes /tmp/android_dex
+          kotlinc \
+            -jvm-target 1.8 \
+            -no-reflect \
+            -Xno-param-assertions \
+            -Xno-call-assertions \
+            -Xno-receiver-assertions \
+            -classpath "$SDK_JAR:$HOME/.cache/tvvoice-android-deps/vosk.jar:$HOME/.cache/tvvoice-android-deps/jna.jar" \
+            -d /tmp/android_classes \
+            android/*.kt
+
+          "$D8_BIN" \
+            --release \
+            --min-api 30 \
+            --lib "$SDK_JAR" \
+            --output /tmp/android_dex \
+            $(find /tmp/android_classes -name '*.class' | sort) \
+            "$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
+            "$HOME/.cache/tvvoice-android-deps/vosk.jar" \
+            "$HOME/.cache/tvvoice-android-deps/jna.jar"
+
+          ls -lh /tmp/android_dex/classes*.dex
+
+  android-release-artifacts:
+    name: Build APK (${{ matrix.variant }})
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: android30-fireos8-armeabi-v7a
+            min_sdk: "30"
+            abis: "armeabi-v7a"
+          - variant: android30-fireos8-arm64-v8a
+            min_sdk: "30"
+            abis: "arm64-v8a"
+          - variant: android33-arm64-v8a
+            min_sdk: "33"
+            abis: "arm64-v8a"
+          - variant: universal-android-firetv
+            min_sdk: "30"
+            abis: "armeabi-v7a arm64-v8a"
+    env:
+      KOTLIN_VERSION: "2.1.20"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Kotlin compiler & Android native/Java dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/kotlinc
+            ~/.cache/tvvoice-android-deps
+          key: android-kt-deps-v2-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+
+      - name: Prepare Kotlin compiler & Vosk/JNA jars + native libs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/kotlinc/bin/kotlinc" ]; then
+            curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+              -o /tmp/kotlinc.zip
+            mkdir -p "$HOME/.local"
+            unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
+            rm -f /tmp/kotlinc.zip
+          fi
+          mkdir -p "$HOME/.cache/tvvoice-android-deps"
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" ]; then
+            curl -sSfL "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.aar" \
+              -o "$HOME/.cache/tvvoice-android-deps/vosk-android.aar"
+            unzip -p "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" classes.jar \
+              > "$HOME/.cache/tvvoice-android-deps/vosk.jar"
+          fi
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/jna.jar" ]; then
+            curl -sSfL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar" \
+              -o "$HOME/.cache/tvvoice-android-deps/jna.jar"
+          fi
+
+      - name: Assemble signed APK for ${{ matrix.variant }}
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/kotlinc/bin:$PATH"
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_JAR="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
+          BUILD_TOOLS="$(dirname "$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -n 1)")"
+
+          cp "$HOME/.cache/tvvoice-android-deps/vosk.jar" vosk.jar
+          cp "$HOME/.cache/tvvoice-android-deps/jna.jar" jna.jar
+          mkdir -p lib
+          for abi in ${{ matrix.abis }}; do
+            mkdir -p "lib/$abi"
+            unzip -oqj "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" "jni/$abi/*.so" -d "lib/$abi" || true
+          done
+          # Stage placeholder raw config so aapt2 links cleanly in CI (replace with real LAN config on device)
+          cp res/raw/endpoint.example.txt res/raw/endpoint.txt
+          cp res/raw/token.example.txt res/raw/token.txt
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci_ca.key -out res/raw/tvca.crt \
+            -days 1 -subj "/CN=TVVoice-CI" 2>/dev/null
+
+          ANDROID_BUILD_TOOLS="$BUILD_TOOLS" \
+          ANDROID_SDK_JAR="$SDK_JAR" \
+          KOTLIN_STDLIB_JAR="$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
+          TARGET_MIN_SDK="${{ matrix.min_sdk }}" \
+          TARGET_ABIS="${{ matrix.abis }}" \
+          OUTPUT_APK="tvvoice-${{ matrix.variant }}.apk" \
+          ./build.sh
+
+          ls -lh "tvvoice-${{ matrix.variant }}.apk"
+
+      - name: Upload APK artifact (${{ matrix.variant }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: tvvoice-${{ matrix.variant }}
+          path: android/tvvoice-${{ matrix.variant }}.apk
+          if-no-files-found: error

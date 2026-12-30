@@ -1,0 +1,144 @@
+package local.tvvoice
+
+import java.util.Locale
+import kotlin.math.roundToLong
+
+/**
+ * Pure Kotlin (zero Android framework dependency) Single-Source-of-Truth wake decision policy.
+ * Executed identically by both Android [VoskWakeDetector] and the JVM replay E2E test harness.
+ */
+internal class WakeDecisionPolicy {
+    data class WordToken(val word: String, val startSec: Double, val endSec: Double, val conf: Double)
+
+    data class Decision(val accepted: Boolean, val reason: String, val endSec: Double)
+
+    private var partialHits: Int = 0
+    private var sawStablePartial: Boolean = false
+    private var lastHeyEndSample: Long = -1L
+    private var lastHeyConf: Double = 0.0
+
+    fun reset() {
+        partialHits = 0
+        sawStablePartial = false
+        lastHeyEndSample = -1L
+        lastHeyConf = 0.0
+    }
+
+    /**
+     * Evaluates a partial text update. Returns true when "hey tv" has been stable for
+     * [PARTIAL_CONFIRM_BLOCKS] consecutive frames and should trigger lattice verification.
+     */
+    fun onPartial(partialText: String?): Boolean {
+        val trimmed = partialText?.trim().orEmpty()
+        if (endsWithWake(trimmed)) {
+            partialHits++
+            if (partialHits >= PARTIAL_CONFIRM_BLOCKS) {
+                partialHits = 0
+                sawStablePartial = true
+                return true
+            }
+            if (partialHits >= 2) {
+                sawStablePartial = true
+            }
+            return false
+        }
+        // Clear stale partial evidence immediately when hypothesis changes away from "hey tv".
+        partialHits = 0
+        sawStablePartial = false
+        return false
+    }
+
+    fun consumeStablePartialFlag(): Boolean {
+        val stable = sawStablePartial
+        partialHits = 0
+        sawStablePartial = false
+        return stable
+    }
+
+    /**
+     * Evaluates word-level lattice tokens against acoustic timing and confidence bounds.
+     * [voskZeroSample] maps Vosk's cumulative timestamps onto the absolute capture timeline.
+     */
+    fun evaluateFinal(words: List<WordToken>?, voskZeroSample: Long, hadStablePartial: Boolean): Decision {
+        if (words.isNullOrEmpty()) {
+            return Decision(accepted = false, reason = "empty", endSec = -1.0)
+        }
+
+        for (i in 0 until words.size - 1) {
+            val hey = words[i]
+            val tv = words[i + 1]
+            if (hey.word != "hey" || tv.word != "tv") continue
+            val tvDur = tv.endSec - tv.startSec
+            val gap = tv.startSec - hey.endSec
+            lastHeyEndSample = -1L
+            return if (tvDur in 0.15..1.2 && gap in -0.05..0.55 &&
+                hey.conf >= 0.35 && tv.conf >= 0.65 && (hey.conf + tv.conf) >= 1.15
+            ) {
+                Decision(accepted = true, reason = "hey-tv", endSec = tv.endSec)
+            } else {
+                Decision(
+                    accepted = false,
+                    reason = String.format(
+                        Locale.US,
+                        "rejected-hey-tv(dur=%.2f,gap=%.2f,conf=%.2f/%.2f)",
+                        tvDur,
+                        gap,
+                        hey.conf,
+                        tv.conf
+                    ),
+                    endSec = -1.0
+                )
+            }
+        }
+
+        // MBR-rescored "[unk] tv" immediately following a confirmed 300 ms "hey tv" partial.
+        if (hadStablePartial) {
+            for (i in 0 until words.size - 1) {
+                val prev = words[i]
+                val tv = words[i + 1]
+                if (prev.word != "[unk]" || tv.word != "tv") continue
+                val tvDur = tv.endSec - tv.startSec
+                val gap = tv.startSec - prev.endSec
+                if (tvDur in 0.15..1.2 && gap in -0.05..0.35 && tv.conf >= 0.85) {
+                    lastHeyEndSample = -1L
+                    return Decision(accepted = true, reason = "mbr-unk-tv", endSec = tv.endSec)
+                }
+            }
+        }
+
+        // Acoustic-sample-indexed split phrase ("hey" then short pause then "tv").
+        val last = words[words.size - 1]
+        if (last.word == "hey" && last.conf >= 0.45) {
+            lastHeyEndSample = voskZeroSample + (last.endSec * 16000.0).roundToLong()
+            lastHeyConf = last.conf
+            return Decision(accepted = false, reason = "staged-hey", endSec = -1.0)
+        }
+        if (last.word == "tv" && lastHeyEndSample >= 0L) {
+            val tvStartSample = voskZeroSample + (last.startSec * 16000.0).roundToLong()
+            val sampleGap = tvStartSample - lastHeyEndSample
+            val tvDur = last.endSec - last.startSec
+            val prevHeyConf = lastHeyConf
+            lastHeyEndSample = -1L
+            return if (sampleGap in -800L..SPLIT_WINDOW_SAMPLES &&
+                tvDur in 0.15..1.2 &&
+                last.conf >= 0.70 && (prevHeyConf + last.conf) >= 1.20
+            ) {
+                Decision(accepted = true, reason = "split-hey-tv", endSec = last.endSec)
+            } else {
+                Decision(accepted = false, reason = "rejected-split", endSec = -1.0)
+            }
+        }
+        lastHeyEndSample = -1L
+        return Decision(accepted = false, reason = "other", endSec = -1.0)
+    }
+
+    companion object {
+        const val PARTIAL_CONFIRM_BLOCKS: Int = 3 // 300 ms stable "hey tv" partial before lattice check
+        const val SPLIT_WINDOW_SAMPLES: Long = 14400L // 0.90 s acoustic gap between "hey" and "tv"
+
+        fun endsWithWake(text: String?): Boolean {
+            if (text.isNullOrEmpty()) return false
+            return text == "hey tv" || text.endsWith(" hey tv")
+        }
+    }
+}
