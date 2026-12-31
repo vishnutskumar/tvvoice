@@ -650,3 +650,68 @@ jobs:
         run: |
           docker run --rm --entrypoint python3 tvvoice-host:ci -c \
             "import pathlib, tempfile, sys; sys.path.insert(0, '/app/server'); import docker_entrypoint as e; d = pathlib.Path(tempfile.mkdtemp()); e.bootstrap_data_dir(d); assert (d / 'token').is_file() and (d / 'certs/server.crt').is_file(); print('Container bootstrap OK')"
+
+  merge-gate:
+    name: Merge Gate
+    needs:
+      - changes
+      - workflow-lint
+      - prek
+      - python-tests
+      - kotlin-replay-tests
+      - android-kotlin-build
+      - android-release-artifacts
+      - android-apk-smoke
+      - docker-host-check
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required CI checks passed
+        shell: bash
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
+          RES_PREK: ${{ needs.prek.result }}
+          RES_PYTHON: ${{ needs.python-tests.result }}
+          RES_KOTLIN: ${{ needs.kotlin-replay-tests.result }}
+          RES_ANDROID_BUILD: ${{ needs.android-kotlin-build.result }}
+          RES_ANDROID_APKS: ${{ needs.android-release-artifacts.result }}
+          RES_ANDROID_SMOKE: ${{ needs.android-apk-smoke.result }}
+          RES_DOCKER: ${{ needs.docker-host-check.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          {
+            echo "## Merge Gate Summary"
+            echo ""
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          check_result() {
+            local label="$1"
+            local result="$2"
+            local allow_skip="$3"
+            echo "| ${label} | \`${result}\` |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$result" = "success" ]; then
+              echo "PASS: ${label} (${result})"
+            elif [ "$allow_skip" = "true" ] && [ "$result" = "skipped" ]; then
+              echo "SKIP: ${label} (${result})"
+            else
+              echo "::error::Required check '${label}' did not pass (result: ${result})"
+              failed=1
+            fi
+          }
+
+          check_result "Detect relevant changes" "$RES_CHANGES" "false"
+          check_result "GitHub Actions lint, format & zizmor audit" "$RES_WORKFLOW_LINT" "true"
+          check_result "Prek linters & guards" "$RES_PREK" "true"
+          check_result "Python tests & benchmarks" "$RES_PYTHON" "true"
+          check_result "Kotlin DSP & pipeline replay E2E" "$RES_KOTLIN" "true"
+          check_result "Android 35 Kotlin compilation & DEX" "$RES_ANDROID_BUILD" "true"
+          check_result "Android APK variant builds" "$RES_ANDROID_APKS" "true"
+          check_result "Android APK emulator smoke tests" "$RES_ANDROID_SMOKE" "true"
+          check_result "Docker host multi-arch builds" "$RES_DOCKER" "true"
+
+          exit "$failed"
