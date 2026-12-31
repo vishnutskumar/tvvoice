@@ -13,5 +13,5 @@
 <!-- BEGIN AUTO-INDEX -->
 ## Auto-Indexed Layout
 
-- **Files:** `test_docker_host.py`, `test_host_api_e2e.py`, `test_orchestrators.py`, `test_remote_v2.py`, `test_tvvoice_backend.py`, `test_wake_e2e.py`
+- **Files:** `test_docker_host.py`, `test_host_api_e2e.py`, `test_orchestrators.py`, `test_remote_v2.py`, `test_sync_agents_md.py`, `test_tvvoice_backend.py`, `test_wake_e2e.py`
 <!-- END AUTO-INDEX -->

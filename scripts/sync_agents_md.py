@@ -5,17 +5,24 @@ Responsibilities:
 - Discovers every qualifying tracked source/tooling directory in the repository.
 - Creates a starter AGENTS.md (What, Why, Special Commands, Auto-Index) for any new
   qualifying directory that does not have one yet.
-- Keeps the managed `<!-- BEGIN AUTO-INDEX -->` / `<!-- END AUTO-INDEX -->` section in
-  every AGENTS.md (and the root Folder Routing table) synchronized with tracked files
-  and subdirectories while preserving hand-authored What/Why/Gotchas prose.
+- On local commits (skipped automatically in CI, `--check`, `--no-llm`, or `TVVOICE_AGENTS_LLM=0`),
+  probes installed coding-agent CLIs (`codex`, `claude`, `gemini`, `agy`, `copilot`, `opencode`,
+  `omp`) using cheap/fast models and uses the first working CLI to draft/update concise
+  `What & Why` and `Special Commands & Gotchas` prose for newly created or changed folders.
+- Always keeps the deterministic `<!-- BEGIN AUTO-INDEX -->` / `<!-- END AUTO-INDEX -->` section
+  and root `<!-- BEGIN FOLDER-ROUTING -->` table synchronized with tracked files and folders.
 - Exits 1 when files were created or updated (matching ruff/yamlfmt pre-commit behavior)
   so new/changed AGENTS.md files are reviewed and staged before commit.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,8 +32,6 @@ INDEX_END = "<!-- END AUTO-INDEX -->"
 ROUTING_START = "<!-- BEGIN FOLDER-ROUTING -->"
 ROUTING_END = "<!-- END FOLDER-ROUTING -->"
 
-# Directories that contain only resources, vendored wrappers, build output, or metadata
-# and do not warrant their own standalone AGENTS.md.
 EXCLUDED_EXACT = {
     ".github",
     "android/assets",
@@ -53,6 +58,73 @@ EXCLUDED_PARTS = {
     "build",
 }
 
+PII_GUARD_RE = re.compile(r"(/Users/|/home/|C:\\Users\\|\b10\.0\.0\.\d+\b)")
+
+
+@dataclass(frozen=True)
+class AgentCliSpec:
+    id: str
+    binary: str
+    command: tuple[str, ...]
+    prompt_via_stdin: bool = True
+
+
+# Ordered cheapest/fastest-first; tries each installed CLI until one succeeds.
+CHEAP_AGENT_CLIS: tuple[AgentCliSpec, ...] = (
+    AgentCliSpec(
+        id="codex",
+        binary="codex",
+        command=(
+            "codex",
+            "exec",
+            "-m",
+            "gpt-5.1-codex-mini",
+            "-c",
+            'model_reasoning_effort="low"',
+            "--sandbox",
+            "read-only",
+            "-",
+        ),
+        prompt_via_stdin=True,
+    ),
+    AgentCliSpec(
+        id="claude",
+        binary="claude",
+        command=("claude", "-p", "--model", "haiku", "--bare"),
+        prompt_via_stdin=True,
+    ),
+    AgentCliSpec(
+        id="gemini",
+        binary="gemini",
+        command=("gemini", "-p", "", "--model", "gemini-2.5-flash"),
+        prompt_via_stdin=True,
+    ),
+    AgentCliSpec(
+        id="agy",
+        binary="agy",
+        command=("agy", "--print", "--mode", "plan"),
+        prompt_via_stdin=True,
+    ),
+    AgentCliSpec(
+        id="copilot",
+        binary="copilot",
+        command=("copilot", "-p"),
+        prompt_via_stdin=False,
+    ),
+    AgentCliSpec(
+        id="opencode",
+        binary="opencode",
+        command=("opencode", "run"),
+        prompt_via_stdin=False,
+    ),
+    AgentCliSpec(
+        id="omp",
+        binary="omp",
+        command=("omp", "--print", "--no-session", "--no-tools", "--thinking=low"),
+        prompt_via_stdin=True,
+    ),
+)
+
 
 def tracked_files() -> list[str]:
     """Return tracked and staged/untracked-non-ignored repo-relative POSIX paths."""
@@ -68,6 +140,18 @@ def tracked_files() -> list[str]:
         if (ROOT / p).exists():
             paths.append(p)
     return sorted(set(paths))
+
+
+def staged_changed_files() -> list[str]:
+    """Return currently staged repo-relative file paths."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(ROOT), "diff", "--cached", "--name-only", "--diff-filter=ACMRD"],
+            text=True,
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+    except subprocess.SubprocessError:
+        return []
 
 
 def is_excluded_dir(rel_dir: str) -> bool:
@@ -125,7 +209,6 @@ def extract_summary_line(agents_path: Path, rel_dir: str) -> str:
     for line in lines:
         s = line.strip()
         if s.startswith("# "):
-            # Prefer subtitle after em-dash when present
             for sep in (" — ", " - "):
                 if sep in s:
                     return s.split(sep, 1)[1].strip()
@@ -190,36 +273,182 @@ def starter_template(rel_dir: str, index_block: str) -> str:
     )
 
 
+def _strip_auto_index(text: str) -> str:
+    if INDEX_START in text and INDEX_END in text:
+        before, rest = text.split(INDEX_START, 1)
+        _, after = rest.split(INDEX_END, 1)
+        return (before.rstrip() + "\n" + after.lstrip()).strip()
+    return text.strip()
+
+
+def _validate_llm_agents_md(rel_dir: str, raw: str) -> str | None:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\n", "", cleaned)
+        cleaned = re.sub(r"\n```$", "", cleaned).strip()
+    if not cleaned or len(cleaned) > 6000:
+        return None
+    if not cleaned.startswith("# "):
+        return None
+    if "## What" not in cleaned:
+        return None
+    if PII_GUARD_RE.search(cleaned):
+        return None
+    # Strip any auto-index block the LLM may have echoed so we always stamp the deterministic one
+    return _strip_auto_index(cleaned)
+
+
+def _build_llm_prompt(rel_dir: str, existing_prose: str, dir_files: list[str], diff_summary: str) -> str:
+    return (
+        f"Update the concise agent guide for directory `{rel_dir}/` in the TV Voice repository.\n"
+        "Output ONLY clean Markdown (no fences, no preamble) with:\n"
+        f"1. Title line: `# `{rel_dir}/` — <short 4-8 word purpose>`\n"
+        "2. `## What & Why` (2-5 terse bullets explaining what this folder owns and why it exists)\n"
+        "3. `## Special Commands & Gotchas` (2-5 terse bullets for commands/invariants an agent needs)\n"
+        "Rules: preserve important existing gotchas, keep under 30 lines total, NO personal paths or private IPs, "
+        "and do NOT include an Auto-Indexed Layout section (it is appended automatically).\n\n"
+        f"Current files in `{rel_dir}/`: {', '.join(dir_files[:30]) or '(none)'}\n\n"
+        f"Existing AGENTS.md:\n{existing_prose or '(new directory)'}\n\n"
+        f"Recent staged diff summary:\n{diff_summary or '(none)'}\n"
+    )
+
+
+def select_candidate_clis(which_fn=shutil.which) -> list[AgentCliSpec]:
+    """Return installed cheap-model agent CLIs, honoring optional TVVOICE_AGENTS_CLI preference."""
+    preferred = os.environ.get("TVVOICE_AGENTS_CLI", "").strip().lower()
+    ordered = list(CHEAP_AGENT_CLIS)
+    if preferred:
+        ordered.sort(key=lambda spec: (0 if spec.id == preferred else 1))
+    return [spec for spec in ordered if which_fn(spec.binary)]
+
+
+def draft_prose_with_any_agent(
+    rel_dir: str,
+    existing_prose: str,
+    dir_files: list[str],
+    diff_summary: str,
+    *,
+    candidates: list[AgentCliSpec] | None = None,
+    runner=subprocess.run,
+    timeout_s: int = 35,
+) -> tuple[str | None, str | None]:
+    """Try each installed cheap-model agent CLI in order until one produces valid AGENTS.md prose."""
+    prompt = _build_llm_prompt(rel_dir, existing_prose, dir_files, diff_summary)
+    clis = candidates if candidates is not None else select_candidate_clis()
+    for spec in clis:
+        cmd = list(spec.command)
+        stdin_text: str | None = prompt if spec.prompt_via_stdin else None
+        if not spec.prompt_via_stdin:
+            cmd.append(prompt)
+        try:
+            proc = runner(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                cwd=str(ROOT),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        validated = _validate_llm_agents_md(rel_dir, proc.stdout or "")
+        if validated is not None:
+            return validated, spec.id
+    return None, None
+
+
+def _llm_enabled(argv: list[str]) -> bool:
+    if "--check" in argv or "--no-llm" in argv:
+        return False
+    if os.environ.get("CI", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if os.environ.get("TVVOICE_AGENTS_LLM", "1").strip().lower() in ("0", "false", "no"):
+        return False
+    return True
+
+
+def _staged_diff_stat(rel_dir: str) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(ROOT), "diff", "--cached", "--stat", "--", rel_dir],
+            text=True,
+        )
+        return out.strip()[:1200]
+    except subprocess.SubprocessError:
+        return ""
+
+
 def main(argv: list[str]) -> int:
     check_only = "--check" in argv
+    use_llm = _llm_enabled(argv)
     files = tracked_files()
     managed_list = discover_directories(files)
     managed_set = set(managed_list)
 
+    staged = staged_changed_files() if use_llm else []
+    staged_set = set(staged)
+    dirs_with_staged_code: set[str] = set()
+    for path in staged:
+        if Path(path).name == "AGENTS.md":
+            continue
+        parent = Path(path).parent.as_posix()
+        if parent in managed_set:
+            dirs_with_staged_code.add(parent)
+
     modified: list[str] = []
 
-    # Pass 1: create or update all non-root AGENTS.md files first so root routing sees fresh titles.
     for rel_dir in managed_list:
         if rel_dir == ".":
             continue
         agents_path = ROOT / rel_dir / "AGENTS.md"
         index_block = build_auto_index(rel_dir, files, managed_set)
-        if not agents_path.is_file():
-            new_content = starter_template(rel_dir, index_block)
+        dir_files, _ = direct_children(rel_dir, files, managed_set)
+        rel_agents = f"{rel_dir}/AGENTS.md"
+        is_new = not agents_path.is_file()
+        needs_llm_refresh = use_llm and (
+            is_new or (rel_dir in dirs_with_staged_code and rel_agents not in staged_set)
+        )
+
+        if is_new:
+            base_text = starter_template(rel_dir, index_block)
+            agent_used: str | None = None
+            if needs_llm_refresh:
+                drafted, agent_used = draft_prose_with_any_agent(
+                    rel_dir, "", dir_files, _staged_diff_stat(rel_dir)
+                )
+                if drafted:
+                    base_text = replace_or_append_block(drafted, INDEX_START, INDEX_END, index_block)
+            if not base_text.endswith("\n"):
+                base_text += "\n"
             if not check_only:
-                agents_path.write_text(new_content, encoding="utf-8")
-            modified.append(f"{rel_dir}/AGENTS.md (created)")
+                agents_path.write_text(base_text, encoding="utf-8")
+            suffix = f"created via {agent_used}" if agent_used else "created"
+            modified.append(f"{rel_agents} ({suffix})")
         else:
             old_content = agents_path.read_text(encoding="utf-8")
-            new_content = replace_or_append_block(old_content, INDEX_START, INDEX_END, index_block)
+            working = old_content
+            agent_used = None
+            if needs_llm_refresh:
+                drafted, agent_used = draft_prose_with_any_agent(
+                    rel_dir,
+                    _strip_auto_index(old_content),
+                    dir_files,
+                    _staged_diff_stat(rel_dir),
+                )
+                if drafted:
+                    working = drafted
+            new_content = replace_or_append_block(working, INDEX_START, INDEX_END, index_block)
             if not new_content.endswith("\n"):
                 new_content += "\n"
             if new_content != old_content:
                 if not check_only:
                     agents_path.write_text(new_content, encoding="utf-8")
-                modified.append(f"{rel_dir}/AGENTS.md (updated)")
+                suffix = f"updated via {agent_used}" if agent_used else "updated"
+                modified.append(f"{rel_agents} ({suffix})")
 
-    # Pass 2: update root AGENTS.md folder routing table.
     root_agents = ROOT / "AGENTS.md"
     routing_block = build_routing_table(managed_list)
     if root_agents.is_file():
