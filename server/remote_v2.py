@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import socket
 import ssl
 import threading
@@ -74,6 +75,17 @@ class JsonPairingStore:
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
         tmp.replace(self._index_path)
 
+    def _resolve_cert_path(self, raw_path: str) -> str:
+        p = Path(raw_path)
+        if p.is_file():
+            return str(p)
+        # Support migrating pairings.json across hosts/containers (e.g., Windows -> Docker /data).
+        basename = raw_path.replace("\\", "/").rsplit("/", 1)[-1]
+        candidate = self._dir / basename
+        if candidate.is_file():
+            return str(candidate)
+        return raw_path
+
     def get_by_host(self, host: str) -> PairingRecord | None:
         with self._lock:
             entries = self._load()
@@ -82,8 +94,8 @@ class JsonPairingStore:
                     return PairingRecord(
                         tv_id=str(item["tv_id"]),
                         host=str(item["host"]),
-                        certfile=str(item["certfile"]),
-                        keyfile=str(item["keyfile"]),
+                        certfile=self._resolve_cert_path(str(item["certfile"])),
+                        keyfile=self._resolve_cert_path(str(item["keyfile"])),
                         peer_fingerprint=str(item.get("peer_fingerprint", "")),
                     )
         return None
@@ -140,6 +152,21 @@ class _AndroidTVRemoteAdapter:
 
     async def async_connect(self) -> None:
         await self._remote.async_connect()
+        if self._record.peer_fingerprint:
+            # Verify the live TLS peer certificate on the actual Remote v2 transport.
+            iface = getattr(self._remote, "_remote_message_interface", None)
+            transport = getattr(iface, "_transport", None) if iface is not None else None
+            ssl_obj = transport.get_extra_info("ssl_object") if transport is not None else None
+            der = ssl_obj.getpeercert(binary_form=True) if ssl_obj is not None else None
+            if not der:
+                self.disconnect()
+                raise DpadError(f"TV {self._record.host} TLS peer certificate unavailable — re-pair required")
+            observed = hashlib.sha256(der).hexdigest()
+            if observed.lower() != self._record.peer_fingerprint.lower():
+                self.disconnect()
+                raise DpadError(
+                    f"TV {self._record.host} TLS certificate fingerprint mismatch — re-pair required"
+                )
         self._available = True
         self._remote.keep_reconnecting()
 
@@ -159,6 +186,16 @@ class _AndroidTVRemoteAdapter:
             pass
 
 
+def default_pairings_dir() -> Path:
+    explicit = os.environ.get("TVVOICE_PAIRINGS_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    data_dir = os.environ.get("TVVOICE_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir) / "remote_pairings"
+    return Path(__file__).resolve().parent / "remote_pairings"
+
+
 class RemoteV2DpadExecutor:
     """Non-ADB Android TV Remote Protocol v2 D-pad executor with pinned TLS verification."""
 
@@ -169,8 +206,7 @@ class RemoteV2DpadExecutor:
         fingerprint_fetcher: Callable[[str, int, float], str] = fetch_peer_cert_sha256,
         key_delay_s: float = KEY_DELAY_S,
     ) -> None:
-        default_dir = Path(__file__).resolve().parent / "remote_pairings"
-        self._store: PairingStore = pairing_store or JsonPairingStore(default_dir)
+        self._store: PairingStore = pairing_store or JsonPairingStore(default_pairings_dir())
         self._session_factory = session_factory
         self._fingerprint_fetcher = fingerprint_fetcher
         self._key_delay_s = key_delay_s
@@ -210,7 +246,9 @@ class RemoteV2DpadExecutor:
         keys = validate_keys(raw_keys)
         record = self._store.get_by_host(host)
         if record is None:
-            raise DpadError(f"TV {host} is not paired for Android TV Remote v2 — run pair_remote.py")
+            raise DpadError(
+                f"TV {host} is not paired for Android TV Remote v2 — run 'docker compose run --rm tvvoice pair {host}'"
+            )
         if not Path(record.certfile).is_file() or not Path(record.keyfile).is_file():
             raise DpadError(f"Missing Remote v2 certificate files for {host} — re-pair required")
 

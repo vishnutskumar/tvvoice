@@ -1,5 +1,8 @@
 <network-security-config>
   <base-config cleartextTrafficPermitted="false">
-    <trust-anchors><certificates src="@raw/tvca"/></trust-anchors>
+    <trust-anchors>
+      <certificates src="system"/>
+      <certificates src="@raw/tvca"/>
+    </trust-anchors>
   </base-config>
 </network-security-config>

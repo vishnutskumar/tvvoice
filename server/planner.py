@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import subprocess
 import time
@@ -22,6 +23,7 @@ from capabilities import (
 from catalog import CatalogCandidate, CinemetaCatalog
 from dpad import DpadError, validate_selection_keys
 from orchestrators import (
+    HOST_CONFIG_STORE,
     OrchestratorAdapter,
     OrchestratorConfig,
     create_orchestrator,
@@ -31,6 +33,8 @@ ALLOWED_CONTROLS = frozenset({"pause", "play", "home", "back", "mute", "unmute",
 ALLOWED_TOOLS = frozenset(
     {
         "app",
+        "close_app",
+        "app_settings",
         "app_search",
         "youtube_video",
         "nuvio_movie",
@@ -270,6 +274,11 @@ class DeterministicRouter:
         "volume down": "volume_down",
         "turn down the volume": "volume_down",
         "quieter": "volume_down",
+        "close app": "close_app",
+        "close this app": "close_app",
+        "close the app": "close_app",
+        "exit app": "close_app",
+        "exit this app": "close_app",
     }
 
     def __init__(self, catalog: CinemetaCatalog) -> None:
@@ -302,6 +311,24 @@ class DeterministicRouter:
         control = self._CONTROLS.get(phrase)
         if control:
             return PlannedAction(control, {"tool": "control", "value": control})
+
+        force_stop_match = re.match(r"^(?:force\s+stop|app\s+settings\s+for)\s+(.+)$", phrase)
+        if force_stop_match:
+            target_app = registry.match_name(force_stop_match.group(1).strip())
+            if target_app is not None:
+                return PlannedAction(
+                    f"app_settings:{target_app.key}",
+                    {"tool": "app_settings", "value": target_app.key},
+                )
+
+        close_match = re.match(r"^(?:close|exit|quit)\s+(.+)$", phrase)
+        if close_match:
+            target_app = registry.match_name(close_match.group(1).strip())
+            if target_app is not None:
+                return PlannedAction(
+                    f"close_app:{target_app.key}",
+                    {"tool": "close_app", "value": target_app.key},
+                )
 
         open_name = re.sub(r"^(?:open|launch|start|go to)\s+", "", phrase).strip()
         app = registry.match_name(open_name)
@@ -403,6 +430,8 @@ class CodexPlanner:
         "Set unused optional fields (target_app, x, y, node_index, keys) to null.\n"
         "Choose one tool:\n"
         "- app: open an installed app; value is an exact app key from apps[].key.\n"
+        "- close_app: close the foreground app (value='current') or a named foreground app (value=apps[].key).\n"
+        "- app_settings: open Android App Info/Force Stop screen for an installed app (value=apps[].key).\n"
         "- app_search: search or play a query/topic/channel inside an installed app whose capabilities include "
         "search:action, search:media, or deeplink:youtube; target_app is that app's key, value is the clean search query.\n"
         "- youtube_video: only if an explicit 11-character YouTube video ID is given and an app has deeplink:youtube.\n"
@@ -442,6 +471,20 @@ class CodexPlanner:
         self._schema_path = schema_path or (base_dir / "schema.json")
         self._tmp_dir = tmp_dir or base_dir
         self._runner = runner
+        self._explicit_config = any(
+            v is not None
+            for v in (
+                orchestrator,
+                model,
+                reasoning_effort,
+                cli_bin,
+                codex_bin,
+                use_wsl,
+                wsl_distro,
+                wsl_workdir,
+            )
+        )
+        self._explicit_adapter = adapter
         self._config = OrchestratorConfig.from_env(
             name=orchestrator,
             model=model,
@@ -462,13 +505,15 @@ class CodexPlanner:
         *,
         timeout: float = DEFAULT_CODEX_TIMEOUT_S,
     ) -> dict[str, Any]:
+        # Static-first, dynamic-last ordering maximizes prompt-cache prefix reuse across turns:
+        # 1) Static PROMPT  2) Semi-static installed apps  3) Conversation  4) Dynamic screen & transcript
         payload: dict[str, Any] = {
-            "transcript": text,
             "apps": registry.to_prompt_payload(),
             "conversation": history or [],
         }
         if screen is not None:
             payload["screen"] = screen.to_prompt_dict()
+        payload["transcript"] = text
 
         image_file: Path | None = None
         try:
@@ -479,39 +524,52 @@ class CodexPlanner:
                     image_file = self._tmp_dir / f".tmp_screen_{uuid.uuid4().hex}.jpg"
                     image_file.write_bytes(image_bytes)
 
+            active_cfg = self._config if self._explicit_config else HOST_CONFIG_STORE.resolve_config()
+            active_adapter = self._explicit_adapter or create_orchestrator(active_cfg.name)
+
             data = json.dumps(payload, ensure_ascii=False)
-            invocation = self._adapter.build_invocation(
+            invocation = active_adapter.build_invocation(
                 prompt=self.PROMPT,
                 payload_json=data,
                 schema_path=self._schema_path if self._schema_path.is_file() else None,
                 image_file=image_file,
-                config=self._config,
+                config=active_cfg,
             )
             effective_timeout = max(1.0, min(DEFAULT_CODEX_TIMEOUT_S, timeout))
+            run_kwargs: dict[str, Any] = {
+                "input": invocation.stdin_bytes,
+                "capture_output": True,
+                "timeout": effective_timeout,
+            }
+            if invocation.env_overrides or (active_cfg.subscription_profile or "default") != "default":
+                from host_auth import TOOL_API_KEY_ENV
+
+                env = os.environ.copy()
+                if (active_cfg.subscription_profile or "default") != "default":
+                    for cred_key in set(TOOL_API_KEY_ENV.values()):
+                        env.pop(cred_key, None)
+                if invocation.env_overrides:
+                    env.update(invocation.env_overrides)
+                run_kwargs["env"] = env
             try:
-                result = self._runner(
-                    invocation.command,
-                    input=invocation.stdin_bytes,
-                    capture_output=True,
-                    timeout=effective_timeout,
-                )
+                result = self._runner(invocation.command, **run_kwargs)
             except subprocess.TimeoutExpired as exc:
-                raise PlanningError(f"{self._adapter.name} timed out") from exc
+                raise PlanningError(f"{active_adapter.name} timed out") from exc
             except OSError as exc:
-                raise PlanningError(f"{self._adapter.name} unavailable") from exc
+                raise PlanningError(f"{active_adapter.name} unavailable") from exc
 
             if result.returncode:
                 combined = (result.stderr + result.stdout).decode(errors="replace")
                 raise PlanningError(codex_error(combined))
 
             raw_stdout = result.stdout.decode("utf-8", errors="replace")
-            extracted = self._adapter.extract_text(raw_stdout)
+            extracted = active_adapter.extract_text(raw_stdout)
             try:
                 decision = parse_strict_json(extracted)
             except ValueError as exc:
                 err = codex_error(raw_stdout)
                 raise PlanningError(
-                    err if err != "Codex unavailable" else f"Invalid {self._adapter.name} response"
+                    err if err != "Codex unavailable" else f"Invalid {active_adapter.name} response"
                 ) from exc
             return decision
         finally:
@@ -567,7 +625,31 @@ def dispatch_decision(
             return DispatchOutcome(action=PlannedAction(f"app:{app.key}", {"tool": "app", "value": app.key}))
         return DispatchOutcome(error="App unavailable")
 
+    if tool == "close_app":
+        if value.casefold() in ("current", "this", "foreground", "app"):
+            return DispatchOutcome(
+                action=PlannedAction("close_app", {"tool": "close_app", "value": "current"})
+            )
+        app = registry.get(value) or registry.match_name(value)
+        if app is not None:
+            return DispatchOutcome(
+                action=PlannedAction(f"close_app:{app.key}", {"tool": "close_app", "value": app.key})
+            )
+        return DispatchOutcome(error="App unavailable")
+
+    if tool == "app_settings":
+        app = registry.get(value) or registry.match_name(value)
+        if app is not None:
+            return DispatchOutcome(
+                action=PlannedAction(f"app_settings:{app.key}", {"tool": "app_settings", "value": app.key})
+            )
+        return DispatchOutcome(error="App unavailable")
+
     if tool == "control":
+        if value == "close_app":
+            return DispatchOutcome(
+                action=PlannedAction("close_app", {"tool": "control", "value": "close_app"})
+            )
         if value in ALLOWED_CONTROLS:
             return DispatchOutcome(action=PlannedAction(value, {"tool": "control", "value": value}))
         return DispatchOutcome(error="Unsupported TV control")

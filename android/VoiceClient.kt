@@ -15,8 +15,8 @@ import org.json.JSONException
 import org.json.JSONObject
 
 /**
- * HTTPS client for the LAN TV Voice relay. Reads relay base URL from `res/raw/endpoint.txt`
- * and bearer token from `res/raw/token.txt` (zero hardcoded IPs or secrets in source).
+ * HTTPS client for the LAN TV Voice relay. Resolves host URL and Keystore-encrypted Bearer token
+ * via [VoiceSettingsStore] (falling back to optional bundled `res/raw/endpoint.txt` and `res/raw/token.txt`).
  */
 internal class VoiceClient(context: Context) {
     fun interface TranscriptListener {
@@ -36,6 +36,7 @@ internal class VoiceClient(context: Context) {
     class BackendException(message: String) : IOException(message)
 
     private val appContext: Context = context.applicationContext
+    private val settingsStore = VoiceSettingsStore(appContext)
 
     @Throws(IOException::class)
     fun send(
@@ -60,13 +61,21 @@ internal class VoiceClient(context: Context) {
         }
 
         val payload = envelope.toString().toByteArray(StandardCharsets.UTF_8)
-        val connection = (URL("${readBaseEndpoint()}/voice").openConnection() as HttpURLConnection)
+        val baseUrl = readBaseEndpoint()
+        val connection = LanTlsTrust.openConnection(
+            "$baseUrl/voice",
+            pinnedSha256 = settingsStore.resolveRelayCertPin(baseUrl)
+        )
         activeConnection?.set(connection)
         try {
             connection.requestMethod = "POST"
             connection.setRequestProperty("Authorization", "Bearer ${readBearerToken()}")
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             connection.setRequestProperty("X-Session", session)
+            connection.setRequestProperty(
+                HostConfigClient.API_VERSION_HEADER,
+                HostConfigClient.API_VERSION.toString()
+            )
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.doOutput = true
@@ -104,15 +113,23 @@ internal class VoiceClient(context: Context) {
         }
     }
 
-    fun sendPartial(pcm: ByteArray?, length: Int): PartialResponse? {
-        if (pcm == null || length < 6400) return null
+    fun sendPartial(
+        pcm: ByteArray?,
+        length: Int,
+        sessionScope: VoiceSessionCoordinator.SessionScope? = null
+    ): PartialResponse? {
+        if (pcm == null || length < 6400 || sessionScope?.isCancelled() == true) return null
         var connection: HttpURLConnection? = null
         return try {
             val body = JSONObject().apply {
                 put("audio_b64", Base64.encodeToString(pcm, 0, length, Base64.NO_WRAP))
             }
             val payload = body.toString().toByteArray(StandardCharsets.UTF_8)
-            connection = (URL("${readBaseEndpoint()}/partial").openConnection() as HttpURLConnection).apply {
+            val baseUrl = readBaseEndpoint()
+            val conn = LanTlsTrust.openConnection(
+                "$baseUrl/partial",
+                pinnedSha256 = settingsStore.resolveRelayCertPin(baseUrl)
+            ).apply {
                 requestMethod = "POST"
                 setRequestProperty("Authorization", "Bearer ${readBearerToken()}")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -121,9 +138,12 @@ internal class VoiceClient(context: Context) {
                 doOutput = true
                 setFixedLengthStreamingMode(payload.size)
             }
-            connection.outputStream.use { it.write(payload) }
-            if (connection.responseCode != 200) return null
-            val json = JSONObject(readAll(connection.inputStream))
+            connection = conn
+            sessionScope?.onCancel { conn.disconnect() }
+            if (sessionScope?.isCancelled() == true) return null
+            conn.outputStream.use { it.write(payload) }
+            if (conn.responseCode != 200) return null
+            val json = JSONObject(readAll(conn.inputStream))
             PartialResponse(
                 text = json.optString("text", "").trim(),
                 state = json.optString("state", "neutral")
@@ -149,7 +169,11 @@ internal class VoiceClient(context: Context) {
         }
 
         val payload = body.toString().toByteArray(StandardCharsets.UTF_8)
-        val connection = URL("${readBaseEndpoint()}/dpad").openConnection() as HttpURLConnection
+        val baseUrl = readBaseEndpoint()
+        val connection = LanTlsTrust.openConnection(
+            "$baseUrl/dpad",
+            pinnedSha256 = settingsStore.resolveRelayCertPin(baseUrl)
+        )
         try {
             connection.requestMethod = "POST"
             connection.setRequestProperty("Authorization", "Bearer ${readBearerToken()}")
@@ -171,32 +195,15 @@ internal class VoiceClient(context: Context) {
 
     @Throws(IOException::class)
     private fun readBaseEndpoint(): String {
-        val raw = readRawConfigLine("endpoint")
+        val raw = settingsStore.resolveRelayEndpoint()
         if (raw.isEmpty()) {
-            throw BackendException("Configure res/raw/endpoint.txt with your TV Voice relay URL")
+            throw BackendException("Configure TV Voice relay URL in Settings")
         }
-        return raw.trimEnd('/')
+        return raw
     }
 
     @Throws(IOException::class)
-    private fun readBearerToken(): String = readRawConfigLine("token")
-
-    @Throws(IOException::class)
-    private fun readRawConfigLine(resourceName: String): String {
-        val resId = appContext.resources.getIdentifier(resourceName, "raw", appContext.packageName)
-        if (resId == 0) return ""
-        BufferedReader(
-            InputStreamReader(appContext.resources.openRawResource(resId), StandardCharsets.UTF_8)
-        ).use { reader ->
-            while (true) {
-                val line = reader.readLine() ?: return ""
-                val trimmed = line.trim()
-                if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                    return trimmed
-                }
-            }
-        }
-    }
+    private fun readBearerToken(): String = settingsStore.resolveRelayToken()
 
     companion object {
         private const val CONNECT_TIMEOUT_MS: Int = 3000

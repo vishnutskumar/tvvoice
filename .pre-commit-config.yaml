@@ -4,9 +4,14 @@ repos:
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
       - id: check-yaml
       - id: check-json
+      - id: check-toml
+      - id: check-xml
       - id: check-merge-conflict
+      - id: check-case-conflict
       - id: check-added-large-files
         args: ["--maxkb=5000"]
       - id: detect-private-key
@@ -25,6 +30,92 @@ repos:
         entry: ktlint
         language: system
         types: [kotlin]
+
+      - id: yamlfmt-workflows
+        name: Format GitHub Actions workflows with yamlfmt
+        entry: yamlfmt -conf .yamlfmt.yml
+        language: system
+        files: '^\.github/workflows/.*\.ya?ml$'
+
+      - id: yamllint-workflows
+        name: Lint GitHub Actions YAML with yamllint
+        entry: yamllint -c .yamllint.yml
+        language: system
+        files: '^\.github/workflows/.*\.ya?ml$'
+
+      - id: actionlint
+        name: Lint GitHub Actions workflows with actionlint
+        entry: actionlint
+        language: system
+        files: '^\.github/workflows/.*\.ya?ml$'
+
+      - id: zizmor
+        name: Security-audit GitHub Actions workflows with zizmor
+        entry: zizmor --no-progress
+        language: system
+        files: '^\.github/workflows/.*\.ya?ml$'
+
+      - id: shell-syntax
+        name: Validate POSIX/Bash shell script syntax
+        entry: >-
+          sh -c 'for f in "$@"; do
+            if head -n 1 "$f" | grep -q bash; then
+              bash -n "$f" || exit 1
+            else
+              sh -n "$f" || exit 1
+            fi
+          done' --
+        language: system
+        types: [shell]
+
+      - id: dockerfile-lint
+        name: Validate Dockerfile syntax and security/hygiene invariants
+        entry: |
+          python3 -c '
+          import re, sys
+          VALID = {
+              "ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE",
+              "FROM", "HEALTHCHECK", "LABEL", "MAINTAINER", "ONBUILD",
+              "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR",
+          }
+          for path in sys.argv[1:]:
+              lines = open(path, encoding="utf-8").read().splitlines()
+              joined, buf = [], ""
+              for lineno, raw in enumerate(lines, 1):
+                  s = raw.strip()
+                  if not buf and (not s or s.startswith("#")):
+                      continue
+                  if s.endswith("\\"):
+                      buf += s[:-1] + " "
+                  else:
+                      joined.append((lineno, (buf + s).strip()))
+                      buf = ""
+              if buf:
+                  sys.exit(f"{path}: trailing line continuation")
+              instrs = []
+              for lineno, stmt in joined:
+                  kw = stmt.split(None, 1)[0].upper()
+                  if kw not in VALID:
+                      sys.exit(f"{path}:{lineno}: invalid Dockerfile instruction {kw!r}")
+                  instrs.append((lineno, kw, stmt))
+              froms = [s for _, k, s in instrs if k == "FROM"]
+              if not froms:
+                  sys.exit(f"{path}: missing FROM instruction")
+              for s in froms:
+                  if re.search(r":latest(\s|$)", s):
+                      sys.exit(f"{path}: avoid unpinned :latest tag in {s!r}")
+              last_from_idx = max(i for i, (_, k, _) in enumerate(instrs) if k == "FROM")
+              final_users = [stmt.split()[1] for _, k, stmt in instrs[last_from_idx:] if k == "USER"]
+              if not final_users or final_users[-1].split(":")[0] in ("root", "0"):
+                  sys.exit(f"{path}: final stage must end with a non-root USER instruction (not root/0)")
+              if not any(k in ("ENTRYPOINT", "CMD") for _, k, _ in instrs[last_from_idx:]):
+                  sys.exit(f"{path}: missing ENTRYPOINT or CMD in final stage")
+              for lineno, k, stmt in instrs:
+                  if k == "RUN" and "apt-get install" in stmt and "/var/lib/apt/lists" not in stmt:
+                      sys.exit(f"{path}:{lineno}: apt-get install must clean /var/lib/apt/lists")
+          '
+        language: system
+        files: '(^|/)Dockerfile(\..+)?$'
 
       - id: check-no-pii
         name: Reject personal paths and private home LAN IPs

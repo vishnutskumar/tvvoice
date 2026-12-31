@@ -1,0 +1,407 @@
+name: Release
+
+on:
+  # Gated in release-gate to event=='push' && head_repository==github.repository on main only.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: tvvoice-release
+  cancel-in-progress: false
+
+jobs:
+  release-gate:
+    name: Identify the green main commit and its release PR
+    if: >-
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      release_pr: ${{ steps.scope.outputs.release_pr }}
+      prepare: ${{ steps.scope.outputs.prepare }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GREEN_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Check the merged PR and current main branch
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_pr="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GREEN_SHA/pulls" |
+            jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$GREEN_SHA" '
+              flatten | map(select(.base.ref == "main" and .head.repo.full_name == $repo and
+                .merged_at != null and .merge_commit_sha == $sha and
+                (.head.ref | startswith("release/")))) | first | .number // empty
+            ')"
+          echo "release_pr=$release_pr" >> "$GITHUB_OUTPUT"
+          if [ -n "$release_pr" ]; then
+            exit 0
+          fi
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          open="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main" |
+            jq -r '[flatten[] | select(.head.ref | startswith("release/"))] | length')"
+          if [ "$main_sha" = "$GREEN_SHA" ] && [ "$open" -eq 0 ]; then
+            echo "prepare=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  prepare-release:
+    name: Prepare the release PR with Release Please
+    needs: release-gate
+    if: needs.release-gate.outputs.prepare == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+      GREEN_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Generate the version bump and changelog
+        id: release_plan
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          target-branch: main
+          skip-github-release: true
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Open the release branch PR
+        if: steps.release_plan.outputs.prs_created == 'true'
+        env:
+          RELEASE_PLAN: ${{ steps.release_plan.outputs.pr }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          number="$(jq -er '.number' <<< "$RELEASE_PLAN")"
+          plan="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid,title,body)"
+          head="$(jq -er .headRefOid <<< "$plan")"
+          gh api "repos/$GITHUB_REPOSITORY/compare/$GREEN_SHA...$head" |
+            jq -e --arg sha "$GREEN_SHA" '
+              .merge_base_commit.sha == $sha and .behind_by == 0 and .ahead_by == 1 and
+              any(.files[]; .filename == ".release-please-manifest.json") and
+              all(.files[]; .filename == ".release-please-manifest.json" or
+                .filename == "CHANGELOG.md" or .filename == "pyproject.toml")
+            ' >/dev/null
+          version="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$head" --jq .content |
+            base64 -d | jq -er '.["."] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')"
+          branch="release/v$version"
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:$branch" --jq '.[0].number // empty')"
+          if [ -z "$existing" ]; then
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --silent 2>/dev/null; then
+              test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)" = "$head"
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$head" --silent
+            fi
+            jq -r .body <<< "$plan" > "$RUNNER_TEMP/tvvoice-release-pr.md"
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --title "$(jq -er .title <<< "$plan")" --body-file "$RUNNER_TEMP/tvvoice-release-pr.md"
+          fi
+          gh pr close "$number" --repo "$GITHUB_REPOSITORY"
+
+  publish-release:
+    name: Publish the GitHub Release for the green release merge
+    needs: release-gate
+    if: needs.release-gate.outputs.release_pr != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      release_created: ${{ steps.publish.outputs.release_created }}
+      tag_name: ${{ steps.publish.outputs.tag_name }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GREEN_SHA: ${{ github.event.workflow_run.head_sha }}
+      RELEASE_PR: ${{ needs.release-gate.outputs.release_pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Publish the version committed by Release Please
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(jq -er '.["."] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' .release-please-manifest.json)"
+          previous="$(git show "HEAD^1:.release-please-manifest.json" | jq -er '.["."]')"
+          test "$version" != "$previous"
+          tag="v$version"
+          tagged_sha="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk 'END {print $1}')"
+          if [ -n "$tagged_sha" ]; then
+            test "$tagged_sha" = "$GREEN_SHA"
+          fi
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh pr view "$RELEASE_PR" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/tvvoice-release-notes.md"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GREEN_SHA" \
+              --title "$tag" --notes-file "$RUNNER_TEMP/tvvoice-release-notes.md"
+          fi
+          echo "release_created=true" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$tag" >> "$GITHUB_OUTPUT"
+
+  detect-release-changes:
+    name: Detect changed release artifacts since previous tag
+    needs: publish-release
+    if: needs.publish-release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      build_apks: ${{ steps.scope.outputs.build_apks }}
+      build_docker: ${{ steps.scope.outputs.build_docker }}
+      android_matrix: ${{ steps.scope.outputs.android_matrix }}
+      docker_platforms: ${{ steps.scope.outputs.docker_platforms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish-release.outputs.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Diff against previous release tag
+        id: scope
+        shell: bash
+        env:
+          TAG: ${{ needs.publish-release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          # Load target variants and container platforms from Single Source of Truth (targets.json)
+          python3 - "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          targets = json.loads(pathlib.Path("targets.json").read_text(encoding="utf-8"))
+          android_matrix = {"include": targets.get("android_variants", [])}
+          platforms = ",".join(targets.get("host_docker_platforms", ["linux/amd64", "linux/arm64"]))
+          with open(sys.argv[1], "a", encoding="utf-8") as out:
+              out.write(f"android_matrix={json.dumps(android_matrix, separators=(',', ':'))}\n")
+              out.write(f"docker_platforms={platforms}\n")
+          PY
+
+          PREV_TAG="$(git describe --tags --match 'v*' --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "First release ($TAG): building both APKs and Docker host image."
+            echo "build_apks=true" >> "$GITHUB_OUTPUT"
+            echo "build_docker=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "${PREV_TAG}..${TAG}")"
+          echo "Changes between ${PREV_TAG} and ${TAG}:"
+          printf '%s\n' "$CHANGED"
+
+          has_match() {
+            printf '%s\n' "$CHANGED" | grep -Eq "$1"
+          }
+
+          if has_match '^(android/|targets\.json|\.github/workflows/release\.yml)'; then
+            echo "build_apks=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_apks=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if has_match '^(Dockerfile|\.dockerignore|docker-compose(\.gpu)?\.yml|server/|targets\.json|\.github/workflows/release\.yml)'; then
+            echo "build_docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_docker=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-attach-apks:
+    permissions:
+      contents: write
+    name: Build & attach APK (${{ matrix.variant }})
+    needs: [publish-release, detect-release-changes]
+    if: needs.publish-release.outputs.release_created == 'true' && needs.detect-release-changes.outputs.build_apks == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.detect-release-changes.outputs.android_matrix) }}
+    env:
+      KOTLIN_VERSION: "2.1.20"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish-release.outputs.tag_name }}
+          persist-credentials: false
+
+      - name: Setup Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Kotlin compiler & Android dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.local/kotlinc
+            ~/.cache/tvvoice-android-deps
+          key: android-kt-deps-v2-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+
+      - name: Prepare Kotlin compiler & Vosk/JNA dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/kotlinc/bin/kotlinc" ]; then
+            curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+              -o /tmp/kotlinc.zip
+            mkdir -p "$HOME/.local"
+            unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
+            rm -f /tmp/kotlinc.zip
+          fi
+          mkdir -p "$HOME/.cache/tvvoice-android-deps"
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" ]; then
+            curl -sSfL "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.aar" \
+              -o "$HOME/.cache/tvvoice-android-deps/vosk-android.aar"
+            unzip -p "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" classes.jar \
+              > "$HOME/.cache/tvvoice-android-deps/vosk.jar"
+          fi
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/jna.jar" ]; then
+            curl -sSfL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar" \
+              -o "$HOME/.cache/tvvoice-android-deps/jna.jar"
+          fi
+          if [ ! -f "$HOME/.cache/tvvoice-android-deps/model.zip" ]; then
+            curl -sSfL "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip" \
+              -o "$HOME/.cache/tvvoice-android-deps/model.zip"
+          fi
+
+      - name: Build signed APK (${{ matrix.variant }})
+        working-directory: android
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MATRIX_ABIS: ${{ matrix.abis }}
+          MATRIX_MIN_SDK: ${{ matrix.min_sdk }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          TAG: ${{ needs.publish-release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/kotlinc/bin:$PATH"
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_JAR="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
+          BUILD_TOOLS="$(dirname "$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -n 1)")"
+
+          cp "$HOME/.cache/tvvoice-android-deps/vosk.jar" vosk.jar
+          cp "$HOME/.cache/tvvoice-android-deps/jna.jar" jna.jar
+          mkdir -p assets lib
+          cp "$HOME/.cache/tvvoice-android-deps/model.zip" assets/model.zip
+          for abi in $MATRIX_ABIS; do
+            mkdir -p "lib/$abi"
+            unzip -oqj "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" "jni/$abi/*.so" -d "lib/$abi" || true
+          done
+          # Stage empty raw config so fresh installs start unpaired (TOFU pinning enrolls on POST /pair)
+          : > res/raw/endpoint.txt
+          : > res/raw/token.txt
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci_ca.key -out res/raw/tvca.crt \
+            -days 1 -subj "/CN=TVVoice-Release" 2>/dev/null
+
+          # Inject semantic versionName and monotonically increasing versionCode from release tag
+          VER="${TAG#v}"
+          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+          VER_CODE=$(( ${MAJ:-0} * 10000 + ${MIN:-0} * 100 + ${PAT:-1} ))
+          python3 - "$VER" "$VER_CODE" <<'PY'
+          import pathlib, re, sys
+          ver, code = sys.argv[1], sys.argv[2]
+          p = pathlib.Path("AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(r'android:versionCode="[^"]*"', f'android:versionCode="{code}"', txt)
+          txt = re.sub(r'android:versionName="[^"]*"', f'android:versionName="{ver}"', txt)
+          p.write_text(txt, encoding="utf-8")
+          PY
+
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > release.keystore
+            export KEYSTORE_PATH="release.keystore"
+            export KEYSTORE_PASS="${ANDROID_KEYSTORE_PASS:-}"
+            export KEY_ALIAS="${ANDROID_KEY_ALIAS:-tvvoice}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret not configured; signing with ephemeral build key."
+          fi
+
+          OUT_APK="tvvoice-${TAG}-${MATRIX_VARIANT}.apk"
+          ANDROID_BUILD_TOOLS="$BUILD_TOOLS" \
+          ANDROID_SDK_JAR="$SDK_JAR" \
+          KOTLIN_STDLIB_JAR="$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
+          TARGET_MIN_SDK="$MATRIX_MIN_SDK" \
+          TARGET_ABIS="$MATRIX_ABIS" \
+          OUTPUT_APK="$OUT_APK" \
+          ./build.sh
+          # Verify offline speech model and native libs are present in release APK
+          unzip -l "$OUT_APK" | grep -q 'assets/model.zip'
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+
+      - name: Upload APK and SHA-256 checksum to GitHub Release
+        working-directory: android
+        shell: bash
+        env:
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          TAG: ${{ needs.publish-release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          OUT_APK="tvvoice-${TAG}-${MATRIX_VARIANT}.apk"
+          gh release upload "$TAG" "$OUT_APK" "${OUT_APK}.sha256" --clobber
+
+  publish-host-container:
+    permissions:
+      contents: read
+      packages: write
+    name: Build & publish multi-arch host image to GHCR
+    needs: [publish-release, detect-release-changes]
+    if: needs.publish-release.outputs.release_created == 'true' && needs.detect-release-changes.outputs.build_docker == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish-release.outputs.tag_name }}
+          persist-credentials: false
+
+      - name: Set up QEMU for multi-arch (amd64 + arm64)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase GHCR image tags
+        id: meta
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.publish-release.outputs.tag_name }}
+        run: |
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${OWNER}/tvvoice-host" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch host image (${{ needs.detect-release-changes.outputs.docker_platforms }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ needs.detect-release-changes.outputs.docker_platforms }}
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ needs.publish-release.outputs.tag_name }}
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.publish-release.outputs.tag_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

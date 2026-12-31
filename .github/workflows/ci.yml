@@ -18,27 +18,41 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       prek: ${{ steps.filter.outputs.prek }}
+      workflows: ${{ steps.filter.outputs.workflows }}
       python: ${{ steps.filter.outputs.python }}
       kotlin: ${{ steps.filter.outputs.kotlin }}
       android: ${{ steps.filter.outputs.android }}
+      docker: ${{ steps.filter.outputs.docker }}
+      python_matrix: ${{ steps.filter.outputs.python_matrix }}
+      android_matrix: ${{ steps.filter.outputs.android_matrix }}
+      emulator_matrix: ${{ steps.filter.outputs.emulator_matrix }}
+      docker_matrix: ${{ steps.filter.outputs.docker_matrix }}
     steps:
-      - name: Checkout (minimal history for diff)
-        uses: actions/checkout@v4
+      - name: Checkout (history for multi-commit diff)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Compute changed path scopes
         id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-            CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            CHANGED="$(git diff --name-only HEAD~1 HEAD)"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            CHANGED="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          elif [ -n "$EVENT_BEFORE" ] \
+            && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            CHANGED="$(git diff --name-only "${EVENT_BEFORE}..${HEAD_SHA}")"
           else
-            # Initial commit on a new branch: run all checks.
+            # Initial commit or unreachable base: run full check suite.
             CHANGED="$(git ls-files)"
           fi
 
@@ -50,7 +64,12 @@ jobs:
           }
 
           if [ -n "$CHANGED" ]; then echo "prek=true" >> "$GITHUB_OUTPUT"; else echo "prek=false" >> "$GITHUB_OUTPUT"; fi
-          if has_match '^(server/|scripts/|pyproject\.toml|\.github/workflows/ci\.yml)'; then
+          if has_match '^(\.github/workflows/|\.yamlfmt\.yml|\.yamllint\.yml|\.pre-commit-config\.yaml)'; then
+            echo "workflows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflows=false" >> "$GITHUB_OUTPUT"
+          fi
+          if has_match '^(server/|scripts/|benchmarks/|pyproject\.toml|targets\.json|\.github/workflows/ci\.yml)'; then
             echo "python=true" >> "$GITHUB_OUTPUT"
           else
             echo "python=false" >> "$GITHUB_OUTPUT"
@@ -60,74 +79,259 @@ jobs:
           else
             echo "kotlin=false" >> "$GITHUB_OUTPUT"
           fi
-          if has_match '^(android/|\.github/workflows/ci\.yml)'; then
+          if has_match '^(android/|scripts/android-apk-smoke\.sh|targets\.json|\.github/workflows/ci\.yml)'; then
             echo "android=true" >> "$GITHUB_OUTPUT"
           else
             echo "android=false" >> "$GITHUB_OUTPUT"
           fi
+          if has_match '^(Dockerfile|\.dockerignore|docker-compose(\.gpu)?\.yml|server/|targets\.json|\.github/workflows/ci\.yml)'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Auto-discover all Python test files, benchmarks, and target OS/architectures from targets.json
+          python3 - "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          targets = json.loads(pathlib.Path("targets.json").read_text(encoding="utf-8"))
+          runners = targets.get("host_test_runners") or ["ubuntu-latest"]
+
+          py_entries = []
+          for runner in runners:
+              for test_file in sorted(pathlib.Path("server/tests").glob("test_*.py")):
+                  py_entries.append({
+                      "suite": test_file.stem,
+                      "os": runner,
+                      "workdir": "server",
+                      "kind": "pytest",
+                      "target": f"tests/{test_file.name}",
+                  })
+              for bench in sorted(pathlib.Path("benchmarks").glob("*benchmark*.py")):
+                  py_entries.append({
+                      "suite": bench.stem,
+                      "os": runner,
+                      "workdir": ".",
+                      "kind": "benchmark",
+                      "target": f"benchmarks/{bench.name}",
+                  })
+
+          apk_variants = targets["android_variants"]
+          tv_emulators = [
+              {
+                  "variant": f"{device['image']}-{device['api']}-{device['abi']}",
+                  "min_sdk": "30",
+                  "abis": device["abi"],
+              }
+              for device in targets["android_tv_emulators"]
+          ]
+          arm_apks = [
+              {
+                  "variant": variant["variant"],
+                  "abi": abi,
+                  "api": 30 if int(variant["min_sdk"]) == 30 else 35,
+                  "emulator": targets["android_arm_emulator"],
+              }
+              for variant in apk_variants
+              for abi in variant["abis"].split()
+          ]
+          tv_apks = [
+              {
+                  "variant": build["variant"],
+                  "abi": device["abi"],
+                  "api": device["api"],
+                  "emulator": device,
+              }
+              for build, device in zip(tv_emulators, targets["android_tv_emulators"], strict=True)
+          ]
+          docker_runners = {"linux/amd64": "ubuntu-latest", "linux/arm64": "ubuntu-24.04-arm"}
+          docker_builds = [
+              {"platform": platform, "runner": docker_runners[platform]}
+              for platform in targets["host_docker_platforms"]
+          ]
+          matrices = {
+              "python_matrix": py_entries,
+              "android_matrix": apk_variants + tv_emulators,
+              "emulator_matrix": tv_apks + arm_apks,
+              "docker_matrix": docker_builds,
+          }
+          with open(sys.argv[1], "a", encoding="utf-8") as out:
+              for name, entries in matrices.items():
+                  out.write(f"{name}={json.dumps({'include': entries}, separators=(',', ':'))}\n")
+          PY
+
+  workflow-lint:
+    name: GitHub Actions lint, format & zizmor audit
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    runs-on: ubuntu-latest
+    env:
+      YAMLFMT_VERSION: "0.21.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv (cached)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Cache yamlfmt binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/yamlfmt
+          key: yamlfmt-${{ env.YAMLFMT_VERSION }}-${{ runner.os }}
+
+      - name: Install workflow linters and zizmor
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv tool install zizmor
+          uv tool install yamllint
+          uv tool install actionlint-py
+          mkdir -p "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/bin/yamlfmt" ]; then
+            curl -sSfL "https://github.com/google/yamlfmt/releases/download/v${YAMLFMT_VERSION}/yamlfmt_${YAMLFMT_VERSION}_Linux_x86_64.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin" yamlfmt
+            chmod +x "$HOME/.local/bin/yamlfmt"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify GitHub Actions formatting (yamlfmt)
+        shell: bash
+        run: yamlfmt -conf .yamlfmt.yml -lint .github/workflows/
+
+      - name: Lint GitHub Actions YAML (yamllint)
+        shell: bash
+        run: yamllint -c .yamllint.yml .github/workflows/
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        shell: bash
+        run: actionlint
+
+      - name: Security-audit GitHub Actions workflows (zizmor)
+        shell: bash
+        run: zizmor --no-progress .github/workflows
 
   prek:
-    name: Prek linters & guards
+    name: Prek linters & guards (changed files)
     needs: changes
     if: needs.changes.outputs.prek == 'true'
     runs-on: ubuntu-latest
+    env:
+      YAMLFMT_VERSION: "0.21.0"
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout with history for diff-only prek
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup uv (cached)
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
 
       - name: Setup Java for ktlint
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Cache prek environments and ktlint binary
-        uses: actions/cache@v4
+      - name: Cache prek environments and local binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/prek
             ~/.local/bin/ktlint
-          key: prek-ktlint-v1-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml', '.editorconfig') }}
+            ~/.local/bin/yamlfmt
+          key: prek-tools-v3-${{ env.YAMLFMT_VERSION }}-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml', '.editorconfig') }}
           restore-keys: |
-            prek-ktlint-v1-${{ runner.os }}-
+            prek-tools-v3-${{ env.YAMLFMT_VERSION }}-${{ runner.os }}-
 
-      - name: Install prek and ktlint (cache-aware)
+      - name: Install prek, ktlint, and workflow linters (cache-aware)
         shell: bash
         run: |
           set -euo pipefail
           uv tool install prek
+          uv tool install zizmor
+          uv tool install yamllint
+          uv tool install actionlint-py
           mkdir -p "$HOME/.local/bin"
           if [ ! -x "$HOME/.local/bin/ktlint" ]; then
             curl -sSfL https://github.com/pinterest/ktlint/releases/download/2.0.0/ktlint \
               -o "$HOME/.local/bin/ktlint"
             chmod +x "$HOME/.local/bin/ktlint"
           fi
+          if [ ! -x "$HOME/.local/bin/yamlfmt" ]; then
+            curl -sSfL "https://github.com/google/yamlfmt/releases/download/v${YAMLFMT_VERSION}/yamlfmt_${YAMLFMT_VERSION}_Linux_x86_64.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin" yamlfmt
+            chmod +x "$HOME/.local/bin/yamlfmt"
+          fi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run prek on all files
-        run: prek run --all-files
+      - name: Run prek on changed files only
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            BASE_COMMIT="$(git merge-base "origin/${BASE_REF}" HEAD)"
+            echo "Running prek on PR diff: ${BASE_COMMIT}...HEAD"
+            prek run --from-ref "$BASE_COMMIT" --to-ref HEAD
+          elif [ -n "$EVENT_BEFORE" ] \
+            && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            echo "Running prek on push diff: ${EVENT_BEFORE}...HEAD"
+            prek run --from-ref "$EVENT_BEFORE" --to-ref HEAD
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            echo "Running prek on last commit: HEAD~1...HEAD"
+            prek run --from-ref HEAD~1 --to-ref HEAD
+          else
+            echo "Initial commit detected; running prek on all files"
+            prek run --all-files
+          fi
 
   python-tests:
-    name: Python backend & orchestrator tests
+    name: Python (${{ matrix.os }} / ${{ matrix.suite }})
     needs: changes
     if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup uv (cached)
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.11"
 
-      - name: Run Python unit & integration tests
-        working-directory: server
-        run: uv run --with numpy python3 -m unittest discover -s tests -v
+      - name: Run ${{ matrix.suite }}
+        working-directory: ${{ matrix.workdir }}
+        shell: bash
+        env:
+          SUITE_KIND: ${{ matrix.kind }}
+          SUITE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ "$SUITE_KIND" = "pytest" ]; then
+            uv run --with numpy --with pytest --with pytest-xdist pytest -n auto "$SUITE_TARGET" -v
+          else
+            uv run --with numpy python "$SUITE_TARGET"
+          fi
 
   kotlin-replay-tests:
     name: Kotlin DSP & pipeline replay E2E
@@ -137,17 +341,19 @@ jobs:
     env:
       KOTLIN_VERSION: "2.1.20"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Cache Kotlin compiler
         id: kotlin-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/kotlinc
           key: kotlinc-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
@@ -183,11 +389,14 @@ jobs:
             android/WakeDecisionPolicy.kt \
             android/SmartEndpointDetector.kt \
             android/MicroWakeNative.kt \
-            e2e-kotlin/WavReader.kt \
-            e2e-kotlin/ProductionPipelineReplayTest.kt
+            e2e-kotlin/*.kt
 
-          java -cp "/tmp/kt_e2e:$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
-            local.tvvoice.ProductionPipelineReplayTest
+          # Auto-discover and run every *Test entrypoint in e2e-kotlin/
+          for kt_test in e2e-kotlin/*Test.kt; do
+            cls="local.tvvoice.$(basename "$kt_test" .kt)"
+            echo "Running Kotlin E2E suite: $cls"
+            java -cp "/tmp/kt_e2e:$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" "$cls"
+          done
 
           # Bytecode performance & JNI binary-contract invariants
           INTRINSICS_COUNT="$(javap -c /tmp/kt_e2e/local/tvvoice/FloatDecimator.class /tmp/kt_e2e/local/tvvoice/AudioFrontend.class | grep -c Intrinsics || true)"
@@ -202,16 +411,18 @@ jobs:
     env:
       KOTLIN_VERSION: "2.1.20"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Cache Kotlin compiler & Vosk/JNA compile stubs
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.local/kotlinc
@@ -262,12 +473,13 @@ jobs:
             -d /tmp/android_classes \
             android/*.kt
 
+          mapfile -t CLASS_FILES < <(find /tmp/android_classes -name '*.class' | sort)
           "$D8_BIN" \
             --release \
             --min-api 30 \
             --lib "$SDK_JAR" \
             --output /tmp/android_dex \
-            $(find /tmp/android_classes -name '*.class' | sort) \
+            "${CLASS_FILES[@]}" \
             "$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
             "$HOME/.cache/tvvoice-android-deps/vosk.jar" \
             "$HOME/.cache/tvvoice-android-deps/jna.jar"
@@ -281,33 +493,22 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: android30-fireos8-armeabi-v7a
-            min_sdk: "30"
-            abis: "armeabi-v7a"
-          - variant: android30-fireos8-arm64-v8a
-            min_sdk: "30"
-            abis: "arm64-v8a"
-          - variant: android33-arm64-v8a
-            min_sdk: "33"
-            abis: "arm64-v8a"
-          - variant: universal-android-firetv
-            min_sdk: "30"
-            abis: "armeabi-v7a arm64-v8a"
+      matrix: ${{ fromJSON(needs.changes.outputs.android_matrix) }}
     env:
       KOTLIN_VERSION: "2.1.20"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Cache Kotlin compiler & Android native/Java dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.local/kotlinc
@@ -340,6 +541,10 @@ jobs:
       - name: Assemble signed APK for ${{ matrix.variant }}
         working-directory: android
         shell: bash
+        env:
+          MATRIX_ABIS: ${{ matrix.abis }}
+          MATRIX_MIN_SDK: ${{ matrix.min_sdk }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/kotlinc/bin:$PATH"
@@ -349,30 +554,165 @@ jobs:
 
           cp "$HOME/.cache/tvvoice-android-deps/vosk.jar" vosk.jar
           cp "$HOME/.cache/tvvoice-android-deps/jna.jar" jna.jar
-          mkdir -p lib
-          for abi in ${{ matrix.abis }}; do
+          mkdir -p assets lib
+          model="$HOME/.cache/tvvoice-android-deps/model.zip"
+          if [ ! -f "$model" ]; then
+            curl -fsSL https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip -o "$model"
+          fi
+          cp "$model" assets/model.zip
+          for abi in $MATRIX_ABIS; do
             mkdir -p "lib/$abi"
-            unzip -oqj "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" "jni/$abi/*.so" -d "lib/$abi" || true
+            unzip -oqj "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" "jni/$abi/*.so" -d "lib/$abi"
           done
-          # Stage placeholder raw config so aapt2 links cleanly in CI (replace with real LAN config on device)
-          cp res/raw/endpoint.example.txt res/raw/endpoint.txt
-          cp res/raw/token.example.txt res/raw/token.txt
+          # Stage empty raw config so fresh installs start unpaired and aapt2 links cleanly
+          : > res/raw/endpoint.txt
+          : > res/raw/token.txt
           openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci_ca.key -out res/raw/tvca.crt \
             -days 1 -subj "/CN=TVVoice-CI" 2>/dev/null
 
           ANDROID_BUILD_TOOLS="$BUILD_TOOLS" \
           ANDROID_SDK_JAR="$SDK_JAR" \
           KOTLIN_STDLIB_JAR="$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
-          TARGET_MIN_SDK="${{ matrix.min_sdk }}" \
-          TARGET_ABIS="${{ matrix.abis }}" \
-          OUTPUT_APK="tvvoice-${{ matrix.variant }}.apk" \
+          TARGET_MIN_SDK="$MATRIX_MIN_SDK" \
+          TARGET_ABIS="$MATRIX_ABIS" \
+          OUTPUT_APK="tvvoice-${MATRIX_VARIANT}.apk" \
           ./build.sh
 
-          ls -lh "tvvoice-${{ matrix.variant }}.apk"
+          ls -lh "tvvoice-${MATRIX_VARIANT}.apk"
 
       - name: Upload APK artifact (${{ matrix.variant }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tvvoice-${{ matrix.variant }}
           path: android/tvvoice-${{ matrix.variant }}.apk
           if-no-files-found: error
+
+  android-apk-smoke:
+    name: APK smoke (API ${{ matrix.api }} / ${{ matrix.variant }} / ${{ matrix.abi }})
+    needs: [changes, android-release-artifacts]
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.emulator_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tvvoice-${{ matrix.variant }}
+
+      - name: Enable KVM for Android emulator
+        run: sudo chmod a+rw /dev/kvm
+
+      - name: Install and launch TV Voice
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          APK: tvvoice-${{ matrix.variant }}.apk
+          APK_ABI: ${{ matrix.abi }}
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.emulator.image }}
+          arch: ${{ matrix.emulator.abi }}
+          script: bash scripts/android-apk-smoke.sh "$APK" "$APK_ABI"
+
+  docker-host-check:
+    name: Docker host image (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.docker_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build host container (cached)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          platforms: ${{ matrix.platform }}
+          tags: tvvoice-host:ci
+          build-args: PRELOAD_ASR_MODELS=tiny.en
+          cache-from: type=gha,scope=tvvoice-host-${{ runner.arch }}
+          cache-to: type=gha,mode=max,scope=tvvoice-host-${{ runner.arch }}
+
+      - name: Smoke-test container entrypoint bootstrap
+        run: |
+          docker run --rm --entrypoint python3 tvvoice-host:ci -c \
+            "import pathlib, tempfile, sys; sys.path.insert(0, '/app/server'); import docker_entrypoint as e; d = pathlib.Path(tempfile.mkdtemp()); e.bootstrap_data_dir(d); assert (d / 'token').is_file() and (d / 'certs/server.crt').is_file(); print('Container bootstrap OK')"
+
+  merge-gate:
+    name: Merge Gate
+    needs:
+      - changes
+      - workflow-lint
+      - prek
+      - python-tests
+      - kotlin-replay-tests
+      - android-kotlin-build
+      - android-release-artifacts
+      - android-apk-smoke
+      - docker-host-check
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all required CI checks passed
+        shell: bash
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
+          RES_PREK: ${{ needs.prek.result }}
+          RES_PYTHON: ${{ needs.python-tests.result }}
+          RES_KOTLIN: ${{ needs.kotlin-replay-tests.result }}
+          RES_ANDROID_BUILD: ${{ needs.android-kotlin-build.result }}
+          RES_ANDROID_APKS: ${{ needs.android-release-artifacts.result }}
+          RES_ANDROID_SMOKE: ${{ needs.android-apk-smoke.result }}
+          RES_DOCKER: ${{ needs.docker-host-check.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          {
+            echo "## Merge Gate Summary"
+            echo ""
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          check_result() {
+            local label="$1"
+            local result="$2"
+            local allow_skip="$3"
+            echo "| ${label} | \`${result}\` |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$result" = "success" ]; then
+              echo "PASS: ${label} (${result})"
+            elif [ "$allow_skip" = "true" ] && [ "$result" = "skipped" ]; then
+              echo "SKIP: ${label} (${result})"
+            else
+              echo "::error::Required check '${label}' did not pass (result: ${result})"
+              failed=1
+            fi
+          }
+
+          check_result "Detect relevant changes" "$RES_CHANGES" "false"
+          check_result "GitHub Actions lint, format & zizmor audit" "$RES_WORKFLOW_LINT" "true"
+          check_result "Prek linters & guards" "$RES_PREK" "true"
+          check_result "Python tests & benchmarks" "$RES_PYTHON" "true"
+          check_result "Kotlin DSP & pipeline replay E2E" "$RES_KOTLIN" "true"
+          check_result "Android 35 Kotlin compilation & DEX" "$RES_ANDROID_BUILD" "true"
+          check_result "Android APK variant builds" "$RES_ANDROID_APKS" "true"
+          check_result "Android APK emulator smoke tests" "$RES_ANDROID_SMOKE" "true"
+          check_result "Docker host multi-arch builds" "$RES_DOCKER" "true"
+
+          exit "$failed"

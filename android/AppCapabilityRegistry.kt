@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import android.view.KeyEvent
 import java.util.Locale
@@ -130,6 +131,34 @@ internal class AppCapabilityRegistry private constructor(private val byKey: Map<
 
             action.startsWith("screen_select:") -> executeScreenSelect(action, actionData, screen, dismissOverlay)
 
+            action == "close_app" -> {
+                dismissOverlay?.invoke()
+                val res = AppExitController.exitForeground(context, expectedPackage = null)
+                if (res == AppExitController.ExitResult.HOME_REQUESTED) null else "Couldn’t close app"
+            }
+
+            action.startsWith("close_app:") -> {
+                val app = getByKey(action.substring("close_app:".length)) ?: return "App unavailable"
+                when (AppExitController.exitForeground(context, expectedPackage = app.packageName)) {
+                    AppExitController.ExitResult.HOME_REQUESTED -> {
+                        dismissOverlay?.invoke()
+                        null
+                    }
+
+                    AppExitController.ExitResult.TARGET_NOT_FOREGROUND -> "${app.label} isn’t open"
+
+                    AppExitController.ExitResult.FOREGROUND_UNKNOWN -> "Enable TV Voice accessibility"
+
+                    AppExitController.ExitResult.UNAVAILABLE -> "Couldn’t close ${app.label}"
+                }
+            }
+
+            action.startsWith("app_settings:") -> {
+                val app = getByKey(action.substring("app_settings:".length)) ?: return "App unavailable"
+                dismissOverlay?.invoke()
+                AppExitController.openAppSettings(context, app.packageName)
+            }
+
             else -> executeControl(context, action, screen, dismissOverlay)
         }
     }
@@ -138,6 +167,9 @@ internal class AppCapabilityRegistry private constructor(private val byKey: Map<
         val rawKeys = action.substring("dpad:".length).trim()
         if (rawKeys.isEmpty()) return "Invalid navigation target"
         val keys = rawKeys.split(',').toTypedArray()
+        if (Build.VERSION.SDK_INT < 33 && dpadDispatcher == null) {
+            return "On-device D-pad navigation requires Android 13+ or Local LAN Host Remote v2"
+        }
         dismissOverlay?.invoke()
         Thread(
             {

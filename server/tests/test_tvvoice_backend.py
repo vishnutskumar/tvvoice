@@ -164,6 +164,23 @@ class TestCapabilitiesAndDynamicDiscovery(unittest.TestCase):
         router = DeterministicRouter(CinemetaCatalog(fetcher=lambda u, t: {"metas": []}))
         self.assertIsNone(router.route("Search YouTube for volcanoes", registry))
 
+    def test_builds_dynamic_asr_hotwords_from_capability_registry(self):
+        import types
+        from unittest.mock import patch
+
+        fake_fw = types.ModuleType("faster_whisper")
+        fake_fw.WhisperModel = object
+        with patch.dict(sys.modules, {"faster_whisper": fake_fw}):
+            import indic_tv
+
+        reg = CapabilityRegistry.from_payload(RICH_APPS)
+        hotwords = indic_tv.build_asr_hotwords(reg)
+        self.assertIsNotNone(hotwords)
+        self.assertIn("Nuvio", hotwords)
+        self.assertIn("YouTube", hotwords)
+        self.assertIn("Plex", hotwords)
+        self.assertIsNone(indic_tv.build_asr_hotwords(CapabilityRegistry([])))
+
 
 class TestDeterministicRouterEdgeCases(unittest.TestCase):
     def setUp(self):
@@ -392,7 +409,7 @@ class TestStrictJsonAndScreenSelection(unittest.TestCase):
         captured_cmd = []
         file_existed_during_call = []
 
-        def fake_run(cmd, input=None, capture_output=True, timeout=None):
+        def fake_run(cmd, input=None, capture_output=True, timeout=None, env=None):
             captured_cmd.extend(cmd)
             if "-i" in cmd:
                 img_path = Path(cmd[cmd.index("-i") + 1])
@@ -607,7 +624,7 @@ class TestDpadNavigation(unittest.TestCase):
     def test_codex_planner_invokes_gpt_6_luna_at_medium_effort(self):
         captured = {}
 
-        def fake_run(cmd, input=None, capture_output=True, timeout=None):
+        def fake_run(cmd, input=None, capture_output=True, timeout=None, env=None):
             captured["cmd"] = cmd
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=b'{"tool":"control","value":"pause"}', stderr=b""

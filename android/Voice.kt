@@ -19,6 +19,8 @@ import android.speech.tts.UtteranceProgressListener
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
@@ -65,6 +67,9 @@ class Voice : Activity() {
     private var recording: Any? = null
 
     @Volatile
+    private var activeSessionScope: VoiceSessionCoordinator.SessionScope? = null
+
+    @Volatile
     private var capturingAudio: Boolean = false
 
     @Volatile
@@ -104,12 +109,44 @@ class Voice : Activity() {
         }
     }
 
+    private fun hideOverlayOnly() {
+        panel.removeCallbacks(dismiss)
+        panel.animate().cancel()
+        panel.visibility = View.INVISIBLE
+    }
+
     private fun finishImmediate() {
         panel.removeCallbacks(dismiss)
         panel.removeCallbacks(listenAgain)
         panel.animate().cancel()
+        VoiceSessionCoordinator.finishSession(activeSessionScope)
+        activeSessionScope = null
         releaseMicOwnership()
         finish()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (recording != null || pendingQuestion != null || activeSessionScope != null) {
+                if (!VoiceSessionCoordinator.cancelActive()) {
+                    cancelOverlayLocally()
+                }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun cancelOverlayLocally() {
+        recording = null
+        capturingAudio = false
+        pendingQuestion = null
+        deferredSpeech = null
+        utteranceId = null
+        speech?.stop()
+        cancelInFlightRequest()
+        releaseMicOwnership()
+        finishImmediate()
     }
 
     private fun releaseMicOwnership() {
@@ -176,7 +213,10 @@ class Voice : Activity() {
 
     override fun onStart() {
         super.onStart()
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+        val handsFreeEnabled = VoiceSettingsStore(this).load().privacy.handsFreeWake
+        if (handsFreeEnabled &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
             try {
                 startForegroundService(Intent(this, WakeService::class.java))
             } catch (err: IllegalStateException) {
@@ -369,13 +409,32 @@ class Voice : Activity() {
 
         val attempt = Any()
         val handsFree = fromWake
+        val sessionScope = if (handsFree) {
+            VoiceSessionCoordinator.currentActive() ?: VoiceSessionCoordinator.startSession()
+        } else {
+            VoiceSessionCoordinator.startSession()
+        }
+        activeSessionScope = sessionScope
+        val sessionConnRef = AtomicReference<HttpURLConnection?>(null)
         val liveSession = if (handsFree) WakeService.attachHandsFreeSession(14000L) else null
         val micToken = if (liveSession == null) MicCoordinator.acquireVoiceSession() else 0L
         recording = attempt
         capturingAudio = true
         activeMicToken = micToken
         val conversation = session
+        sessionScope.onCancel {
+            liveSession?.close()
+            sessionConnRef.getAndSet(null)?.let { conn ->
+                Thread({ runCatching { conn.disconnect() } }, "TVVoiceCancel").start()
+            }
+            runOnUiThread {
+                if (recording === attempt || activeSessionScope === sessionScope) {
+                    cancelOverlayLocally()
+                }
+            }
+        }
 
+        panel.visibility = View.VISIBLE
         if (panel.isLaidOut) {
             panel.animate().cancel()
             panel.alpha = 1f
@@ -385,13 +444,21 @@ class Voice : Activity() {
         meter.level = 0f
         show(VoiceStage.RECORDING, if (liveSession != null) "Listening · TV mic" else "Listening…")
 
-        // Capture foreground UI tree + Android 11+ screenshot in parallel while the user speaks.
-        val screenFuture = snapshotPool.submit(screenController::captureSnapshot)
+        val settings = VoiceSettingsStore(this).load()
+        val privacy = settings.privacy
+        // Capture foreground UI tree and/or screenshot strictly per user PrivacyPolicy.
+        val screenFuture = snapshotPool.submit<ScreenController.Snapshot?> {
+            screenController.captureSnapshot(
+                includeUiTree = privacy.shareUiTree,
+                includeScreenshot = privacy.shareScreenshots
+            )
+        }
 
         Thread(
             {
                 val focusLease = WakeService.claimPendingFocusLease()
                     ?: PlaybackFocusController.acquireForCommand(this)
+                sessionScope.onCancel { focusLease.close() }
                 try {
                     val data = focusLease.use {
                         if (liveSession != null) {
@@ -405,7 +472,7 @@ class Voice : Activity() {
                             if (!MicCoordinator.waitForWakeRelease(WAKE_RELEASE_TIMEOUT_MS)) {
                                 throw CaptureException("Microphone busy — try again")
                             }
-                            if (recording !== attempt) return@Thread
+                            if (recording !== attempt || sessionScope.isCancelled()) return@Thread
 
                             val handoff = if (handsFree) MicCoordinator.consumeHandoffPcm(micToken) else ByteArray(0)
                             val recorded = try {
@@ -418,72 +485,117 @@ class Voice : Activity() {
                             concatPcm(handoff, recorded)
                         }
                     }
-                    if (recording !== attempt) return@Thread
+                    if (recording !== attempt || sessionScope.isCancelled()) return@Thread
 
                     if (data.size < 6400) {
                         throw CaptureException("Hold the button while speaking")
                     }
 
                     runOnUiThread {
-                        if (recording === attempt) show(VoiceStage.WAITING, "Working on it…")
+                        if (recording === attempt &&
+                            !sessionScope.isCancelled()
+                        ) {
+                            show(VoiceStage.WAITING, "Working on it…")
+                        }
                     }
 
                     val registry = AppCapabilityRegistry.discover(this)
                     val screenSnapshot = runCatching { screenFuture.get(300L, TimeUnit.MILLISECONDS) }.getOrNull()
-                    if (recording !== attempt) return@Thread
+                    if (recording !== attempt || sessionScope.isCancelled()) return@Thread
 
-                    val response = voiceClient.send(
-                        pcm = data,
-                        appsManifest = registry.toManifestJson(),
-                        session = conversation,
-                        screenSnapshot = screenSnapshot,
-                        activeConnection = inFlightConn,
-                        transcriptListener = { heard ->
-                            runOnUiThread {
-                                if (recording === attempt) show(VoiceStage.WAITING, heard)
+                    val settingsStore = VoiceSettingsStore(this)
+                    val pipeline = VoicePipelineFactory.create(
+                        context = this,
+                        settings = settings,
+                        store = settingsStore,
+                        voiceClient = voiceClient,
+                        registry = registry,
+                        screen = screenController
+                    )
+                    val turnOutcome = pipeline.executeTurn(
+                        request = VoiceTurnRequest(
+                            pcm16 = data,
+                            sessionId = conversation,
+                            registry = registry,
+                            screenSnapshot = screenSnapshot,
+                            privacy = privacy
+                        ),
+                        scope = sessionScope,
+                        callbacks = object : VoiceTurnCallbacks {
+                            override val activeConnectionRef: AtomicReference<HttpURLConnection?> = sessionConnRef
+
+                            override fun onStatus(text: String) {
+                                runOnUiThread {
+                                    if (recording === attempt && !sessionScope.isCancelled()) {
+                                        show(VoiceStage.WAITING, text)
+                                    }
+                                }
+                            }
+
+                            override fun dismissOverlay() {
+                                if (pipeline is StandaloneVoicePipeline) {
+                                    // Keep activeSessionScope alive so Remote Back cancels multi-step agent loops.
+                                    runOnUiThread { hideOverlayOnly() }
+                                } else {
+                                    runOnUiThread { finishImmediate() }
+                                }
                             }
                         }
                     )
 
                     runOnUiThread {
-                        if (recording !== attempt) return@runOnUiThread
+                        if (recording !== attempt || sessionScope.isCancelled()) return@runOnUiThread
                         recording = null
-                        if (response.question.isNotEmpty()) {
-                            ask(response.question)
-                            return@runOnUiThread
-                        }
-                        if (response.text.isEmpty()) {
-                            show(VoiceStage.RETRY, "No speech heard")
-                            return@runOnUiThread
-                        }
-                        if (response.action.isEmpty()) {
-                            if (response.error.isEmpty()) {
-                                finish()
-                            } else {
-                                show(VoiceStage.RETRY, "${response.text}\n${response.error}")
-                            }
-                            return@runOnUiThread
-                        }
+                        when (turnOutcome) {
+                            VoiceTurnOutcome.Cancelled -> return@runOnUiThread
 
-                        show(VoiceStage.RESULT, response.text)
-                        val execErr = registry.execute(
-                            context = this,
-                            action = response.action,
-                            actionData = response.actionData,
-                            screen = screenController,
-                            dpadDispatcher = voiceClient::sendDpad,
-                            dismissOverlay = ::finishImmediate
-                        )
-                        if (!execErr.isNullOrEmpty()) {
-                            show(VoiceStage.RETRY, execErr)
+                            is VoiceTurnOutcome.AskUser -> {
+                                ask(turnOutcome.question)
+                                return@runOnUiThread
+                            }
+
+                            is VoiceTurnOutcome.Failed -> {
+                                VoiceSessionCoordinator.finishSession(sessionScope)
+                                if (activeSessionScope === sessionScope) activeSessionScope = null
+                                show(VoiceStage.RETRY, turnOutcome.message)
+                            }
+
+                            is VoiceTurnOutcome.Completed -> {
+                                VoiceSessionCoordinator.finishSession(sessionScope)
+                                if (activeSessionScope === sessionScope) activeSessionScope = null
+                                if (turnOutcome.summary.isEmpty()) {
+                                    finish()
+                                } else {
+                                    show(VoiceStage.RESULT, turnOutcome.summary)
+                                }
+                            }
+
+                            is VoiceTurnOutcome.DeferredAction -> {
+                                VoiceSessionCoordinator.finishSession(sessionScope)
+                                if (activeSessionScope === sessionScope) activeSessionScope = null
+                                show(VoiceStage.RESULT, turnOutcome.transcript)
+                                val execErr = registry.execute(
+                                    context = this,
+                                    action = turnOutcome.action,
+                                    actionData = turnOutcome.actionData,
+                                    screen = screenController,
+                                    dpadDispatcher = voiceClient::sendDpad,
+                                    dismissOverlay = ::finishImmediate
+                                )
+                                if (!execErr.isNullOrEmpty()) {
+                                    show(VoiceStage.RETRY, execErr)
+                                }
+                            }
                         }
                     }
                 } catch (error: Exception) {
                     runOnUiThread {
-                        if (recording !== attempt) return@runOnUiThread
+                        if (recording !== attempt || sessionScope.isCancelled()) return@runOnUiThread
                         Log.e("TVVoice", "Capture/request failed", error)
                         recording = null
                         capturingAudio = false
+                        VoiceSessionCoordinator.finishSession(sessionScope)
+                        if (activeSessionScope === sessionScope) activeSessionScope = null
                         if (activeMicToken == micToken) activeMicToken = 0L
                         MicCoordinator.releaseVoiceSession(micToken, RESUME_SETTLE_MS)
                         show(VoiceStage.RETRY, formatError(error))
@@ -498,9 +610,16 @@ class Voice : Activity() {
 
     private fun newEndpointDetector(attempt: Any): SmartEndpointDetector? {
         if (!tap) return null
+        val scope = activeSessionScope
+        val useLanPartial = VoiceSettingsStore(this).load().backend is VoiceBackendConfig.LanRelay
         return SmartEndpointDetector(
-            transport = { pcm, len ->
-                voiceClient.sendPartial(pcm, len)?.let { SmartEndpointDetector.PartialResult(it.text, it.state) }
+            transport = if (useLanPartial) {
+                { pcm, len ->
+                    voiceClient.sendPartial(pcm, len, scope)
+                        ?.let { SmartEndpointDetector.PartialResult(it.text, it.state) }
+                }
+            } else {
+                null
             },
             listener = { liveText ->
                 runOnUiThread {

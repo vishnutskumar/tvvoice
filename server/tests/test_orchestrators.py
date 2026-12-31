@@ -17,8 +17,10 @@ if str(SERVER_DIR) not in sys.path:
 from capabilities import CapabilityRegistry
 from orchestrators import (
     SUPPORTED_ORCHESTRATORS,
+    HostConfigStore,
     OrchestratorConfig,
     create_orchestrator,
+    describe_host_capabilities,
 )
 from planner import CodexPlanner, ScreenContext
 
@@ -33,19 +35,88 @@ SAMPLE_APPS = [
 
 
 class TestMultiOrchestratorSupport(unittest.TestCase):
-    def test_supports_all_four_orchestrators_and_aliases(self) -> None:
-        self.assertEqual(SUPPORTED_ORCHESTRATORS, ("codex", "claude-code", "antigravity", "omp"))
+    def test_supports_all_ten_orchestrators_and_aliases(self) -> None:
+        self.assertEqual(
+            SUPPORTED_ORCHESTRATORS,
+            (
+                "codex",
+                "claude-code",
+                "antigravity",
+                "gemini-cli",
+                "copilot",
+                "grok",
+                "cursor",
+                "opencode",
+                "omp",
+                "acp",
+            ),
+        )
         self.assertEqual(OrchestratorConfig.from_env(name="claude").name, "claude-code")
         self.assertEqual(OrchestratorConfig.from_env(name="agy").name, "antigravity")
+        self.assertEqual(OrchestratorConfig.from_env(name="gemini").name, "gemini-cli")
+        self.assertEqual(OrchestratorConfig.from_env(name="github-copilot").name, "copilot")
+        self.assertEqual(OrchestratorConfig.from_env(name="grok-cli").name, "grok")
         with self.assertRaises(ValueError):
             OrchestratorConfig.from_env(name="unknown-cli")
         with self.assertRaises(ValueError):
             create_orchestrator("unknown-cli")
 
+    def test_host_config_store_persists_overrides_and_rejects_impossible_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = HostConfigStore(Path(td) / "host_config.json")
+            cfg = store.update(
+                orchestrator="claude-code",
+                model="opus",
+                reasoning_effort="high",
+                subscription_profile="work",
+                asr_model="distil-large-v3",
+                asr_device="cpu",
+                verify_runtime=False,
+            )
+            self.assertEqual(cfg.name, "claude-code")
+            self.assertEqual(cfg.model, "opus")
+            self.assertEqual(cfg.reasoning_effort, "high")
+            self.assertEqual(cfg.subscription_profile, "work")
+            self.assertEqual(store.saved_asr_model(), "distil-large-v3")
+            self.assertEqual(store.saved_asr_device(), "cpu")
+
+            # Claude Code only supports low/medium/high — xhigh must be rejected with a clear error.
+            with self.assertRaisesRegex(ValueError, "does not support 'xhigh'"):
+                store.update(reasoning_effort="xhigh")
+
+            # Path traversal in subscription profile must be rejected.
+            with self.assertRaisesRegex(ValueError, "Invalid subscription profile"):
+                store.update(subscription_profile="../escape")
+
+            caps = describe_host_capabilities(asr_device="cpu", asr_model="distil-large-v3", store=store)
+            self.assertEqual(caps["orchestrator"], "claude-code")
+            self.assertEqual(caps["subscription_profile"], "work")
+            self.assertGreaterEqual(len(caps["tools"]), 10)
+            self.assertTrue(any(m["id"] == "distil-large-v3" for m in caps["asr_models"]))
+
+    def test_profile_api_key_persists_isolated_dotenv_and_marks_signed_in(self) -> None:
+        import os
+        from unittest import mock
+
+        import host_auth
+        from orchestrators import resolve_profile_env
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"TVVOICE_DATA_DIR": td}, clear=False):
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+                self.assertFalse(host_auth.is_profile_signed_in("claude-code", "work"))
+                env_var = host_auth.save_profile_api_key("claude-code", "work", "sk-ant-test-123")
+                self.assertEqual(env_var, "ANTHROPIC_API_KEY")
+                self.assertTrue(host_auth.is_profile_signed_in("claude-code", "work"))
+                self.assertFalse(host_auth.is_profile_signed_in("claude-code", "personal"))
+                env = resolve_profile_env("claude-code", "work")
+                self.assertEqual(env["ANTHROPIC_API_KEY"], "sk-ant-test-123")
+                self.assertEqual(Path(env["CLAUDE_CONFIG_DIR"]).parts[-2:], ("claude", "work"))
+
     def test_codex_orchestrator_supports_native_and_wsl_modes(self) -> None:
         captured = {}
 
-        def fake_run(cmd, input=None, capture_output=True, timeout=None):
+        def fake_run(cmd, input=None, capture_output=True, timeout=None, env=None):
             captured["cmd"] = cmd
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=b'{"tool":"control","value":"pause"}', stderr=b""
@@ -88,7 +159,7 @@ class TestMultiOrchestratorSupport(unittest.TestCase):
             },
         }
 
-        def fake_run(cmd, input=None, capture_output=True, timeout=None):
+        def fake_run(cmd, input=None, capture_output=True, timeout=None, env=None):
             captured["cmd"] = cmd
             captured["stdin"] = input.decode("utf-8")
             return subprocess.CompletedProcess(
@@ -127,7 +198,7 @@ class TestMultiOrchestratorSupport(unittest.TestCase):
         captured = {}
         envelope = {"result": '{"tool":"app","value":"youtube"}'}
 
-        def fake_run(cmd, input=None, capture_output=True, timeout=None):
+        def fake_run(cmd, input=None, capture_output=True, timeout=None, env=None):
             captured["cmd"] = cmd
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps(envelope).encode("utf-8"), stderr=b""
@@ -163,7 +234,7 @@ class TestMultiOrchestratorSupport(unittest.TestCase):
             ]
         )
 
-        def fake_run(cmd, input=None, capture_output=True, timeout=None):
+        def fake_run(cmd, input=None, capture_output=True, timeout=None, env=None):
             captured["cmd"] = cmd
             return subprocess.CompletedProcess(cmd, 0, stdout=ndjson.encode("utf-8"), stderr=b"")
 

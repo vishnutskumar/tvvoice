@@ -1,0 +1,35 @@
+services:
+  tvvoice:
+    # Pull prebuilt multi-arch (amd64 + arm64) image from GHCR, or build locally with `docker compose up -d --build`.
+    # Works out of the box on CPU (Linux, macOS, Windows, Raspberry Pi).
+    # For NVIDIA GPU acceleration, run: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+    image: ${TVVOICE_IMAGE:-ghcr.io/vishnutskumar/tvvoice-host:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tvvoice-host
+    # Always-on background service: automatically restarts on crash and host reboot.
+    restart: unless-stopped
+    ports:
+      - "${TVVOICE_RELAY_PORT:-8766}:8766"
+    volumes:
+      - tvvoice-data:/data
+    environment:
+      TVVOICE_DATA_DIR: /data
+      TVVOICE_PUBLIC_PORT: ${TVVOICE_RELAY_PORT:-8766}
+      CODEX_HOME: /data/auth/codex
+      TVVOICE_ORCHESTRATOR: ${TVVOICE_ORCHESTRATOR:-codex}
+      TVVOICE_MODEL: ${TVVOICE_MODEL:-}
+      TVVOICE_REASONING_EFFORT: ${TVVOICE_REASONING_EFFORT:-medium}
+      TVVOICE_LANG: ${TVVOICE_LANG:-en}
+      # Auto-detects NVIDIA CUDA when GPU is attached; otherwise falls back automatically to CPU int8.
+      TVVOICE_ASR_DEVICE: ${TVVOICE_ASR_DEVICE:-auto}
+      TVVOICE_ASR_MODEL: ${TVVOICE_ASR_MODEL:-}
+      TVVOICE_ASR_COMPUTE: ${TVVOICE_ASR_COMPUTE:-}
+      # Optional: set to your host LAN IP so the auto-generated TLS cert includes it as a SAN.
+      TVVOICE_HOST_IP: ${TVVOICE_HOST_IP:-}
+      # Optional: restrict LAN clients to comma-separated TV IPs (defaults to private RFC1918 LAN + Bearer auth).
+      TVVOICE_ALLOW_IPS: ${TVVOICE_ALLOW_IPS:-}
+
+volumes:
+  tvvoice-data:

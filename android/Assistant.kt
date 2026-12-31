@@ -35,6 +35,8 @@ class Assistant : VoiceInteractionService() {
         @Volatile
         private var current: Assistant? = null
 
+        fun isActive(): Boolean = current != null
+
         fun wake(fallbackContext: Context?) {
             val active = current
             if (active != null) {
