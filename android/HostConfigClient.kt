@@ -52,6 +52,7 @@ internal data class HostConfigState(
     val asrDevice: String,
     val asrDevicePref: String,
     val cudaAvailable: Boolean,
+    val accelerators: List<String>,
     val asrModel: String,
     val asrStatus: String,
     val asrError: String,
@@ -59,6 +60,35 @@ internal data class HostConfigState(
     val tools: List<HostToolSpec>
 ) {
     fun currentTool(): HostToolSpec? = tools.firstOrNull { it.id == orchestrator }
+
+    fun hasAccelerator(): Boolean = cudaAvailable || accelerators.isNotEmpty()
+
+    fun acceleratorNames(): List<String> {
+        val raw = accelerators.ifEmpty { if (cudaAvailable) listOf("cuda") else emptyList() }
+        return raw.map { id ->
+            when (id.lowercase()) {
+                "cuda" -> "NVIDIA CUDA GPU"
+                "rocm" -> "AMD ROCm GPU"
+                "apple-ane" -> "Apple Neural Engine / Metal"
+                "intel-npu" -> "Intel NPU"
+                "hailo-npu" -> "Hailo NPU"
+                "rockchip-npu" -> "Rockchip NPU"
+                "coral-tpu" -> "Coral Edge TPU"
+                "drm-gpu" -> "DRM GPU"
+                "external" -> "External GPU / NPU Endpoint"
+                else -> id.uppercase()
+            }
+        }
+    }
+
+    fun acceleratorSummary(): String {
+        val names = acceleratorNames()
+        return if (names.isEmpty()) {
+            "CPU mode · no GPU / NPU accelerator attached"
+        } else {
+            "${names.joinToString(" · ")} detected on host"
+        }
+    }
 }
 
 internal sealed interface HostConfigResult {
@@ -321,6 +351,9 @@ internal object HostConfigClient {
                 )
             )
         }
+        val cudaAvail = json.optBoolean("cuda_available", false)
+        val parsedAccels = jsonArrayToStrings(json.optJSONArray("accelerators"))
+            .ifEmpty { if (cudaAvail) listOf("cuda") else emptyList() }
         return HostConfigState(
             orchestrator = json.optString("orchestrator", "codex"),
             model = json.optString("model", ""),
@@ -328,7 +361,8 @@ internal object HostConfigClient {
             subscriptionProfile = json.optString("subscription_profile", "default"),
             asrDevice = json.optString("asr_device", ""),
             asrDevicePref = json.optString("asr_device_pref", "auto"),
-            cudaAvailable = json.optBoolean("cuda_available", false),
+            cudaAvailable = cudaAvail,
+            accelerators = parsedAccels,
             asrModel = json.optString("asr_model", ""),
             asrStatus = json.optString("asr_status", "ready"),
             asrError = json.optString("asr_error", ""),

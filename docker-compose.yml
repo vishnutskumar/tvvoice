@@ -1,8 +1,8 @@
 services:
   tvvoice:
     # Pull prebuilt multi-arch (amd64 + arm64) image from GHCR, or build locally with `docker compose up -d --build`.
-    # Works out of the box on CPU (Linux, macOS, Windows, Raspberry Pi).
-    # For NVIDIA GPU acceleration, run: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+    # Use `./scripts/start-host.sh` to auto-enable NVIDIA CUDA GPUs and Linux GPUs/NPUs with automatic CPU fallback.
+    # Running `docker compose up -d` directly works everywhere on CPU (Linux, macOS, Windows, Raspberry Pi).
     image: ${TVVOICE_IMAGE:-ghcr.io/vishnutskumar/tvvoice-host:latest}
     build:
       context: .
@@ -12,6 +12,9 @@ services:
     restart: unless-stopped
     ports:
       - "${TVVOICE_RELAY_PORT:-8766}:8766"
+    extra_hosts:
+      # Lets the container reach native host GPU/NPU services (e.g. Apple Silicon mlx-whisper / whisper.cpp, ROCm, OpenVINO, Hailo, Ollama)
+      - "host.docker.internal:host-gateway"
     volumes:
       - tvvoice-data:/data
     environment:
@@ -22,10 +25,13 @@ services:
       TVVOICE_MODEL: ${TVVOICE_MODEL:-}
       TVVOICE_REASONING_EFFORT: ${TVVOICE_REASONING_EFFORT:-medium}
       TVVOICE_LANG: ${TVVOICE_LANG:-en}
-      # Auto-detects NVIDIA CUDA when GPU is attached; otherwise falls back automatically to CPU int8.
+      # Auto-detects host GPU/NPU accelerators; falls back automatically to CPU int8.
       TVVOICE_ASR_DEVICE: ${TVVOICE_ASR_DEVICE:-auto}
       TVVOICE_ASR_MODEL: ${TVVOICE_ASR_MODEL:-}
       TVVOICE_ASR_COMPUTE: ${TVVOICE_ASR_COMPUTE:-}
+      # Optional: point to a native host GPU/NPU OpenAI-compatible STT endpoint (e.g. http://host.docker.internal:8000/v1/audio/transcriptions)
+      TVVOICE_ASR_ENDPOINT: ${TVVOICE_ASR_ENDPOINT:-}
+      TVVOICE_ASR_ACCELERATOR: ${TVVOICE_ASR_ACCELERATOR:-}
       # Optional: set to your host LAN IP so the auto-generated TLS cert includes it as a SAN.
       TVVOICE_HOST_IP: ${TVVOICE_HOST_IP:-}
       # Optional: restrict LAN clients to comma-separated TV IPs (defaults to private RFC1918 LAN + Bearer auth).

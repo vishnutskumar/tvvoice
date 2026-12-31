@@ -63,6 +63,56 @@ jobs:
             printf '%s\n' "$CHANGED" | grep -Eq "$1"
           }
 
+          # Skip heavy CI jobs when a commit/PR only bumps release metadata (Release Please).
+          RELEASE_ONLY=true
+          if [ -z "$CHANGED" ]; then
+            RELEASE_ONLY=false
+          else
+            DIFF_RANGE="HEAD~1..HEAD"
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              DIFF_RANGE="origin/${BASE_REF}...HEAD"
+            elif [ -n "$EVENT_BEFORE" ] \
+              && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              DIFF_RANGE="${EVENT_BEFORE}..${HEAD_SHA}"
+            fi
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                .release-please-manifest.json|CHANGELOG.md) ;;
+                pyproject.toml)
+                  # Allow pyproject.toml in release-only mode ONLY if the diff touches nothing but `version = "..."`.
+                  NON_VER="$(git diff -U0 "$DIFF_RANGE" -- pyproject.toml | grep -E '^[+-]' | grep -Ev '^[+-]{3} |^[+-]version = "[0-9]+\.[0-9]+\.[0-9]+"$' || true)"
+                  if [ -n "$NON_VER" ]; then
+                    RELEASE_ONLY=false
+                    break
+                  fi
+                  ;;
+                *)
+                  RELEASE_ONLY=false
+                  break
+                  ;;
+              esac
+            done <<< "$CHANGED"
+          fi
+
+          if [ "$RELEASE_ONLY" = "true" ]; then
+            echo "Release version bump only — skipping heavy CI jobs."
+            {
+              echo "prek=false"
+              echo "workflows=false"
+              echo "python=false"
+              echo "kotlin=false"
+              echo "android=false"
+              echo "docker=false"
+              echo 'python_matrix={"include":[]}'
+              echo 'android_matrix={"include":[]}'
+              echo 'emulator_matrix={"include":[]}'
+              echo 'docker_matrix={"include":[]}'
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if [ -n "$CHANGED" ]; then echo "prek=true" >> "$GITHUB_OUTPUT"; else echo "prek=false" >> "$GITHUB_OUTPUT"; fi
           if has_match '^(\.github/workflows/|\.yamlfmt\.yml|\.yamllint\.yml|\.pre-commit-config\.yaml)'; then
             echo "workflows=true" >> "$GITHUB_OUTPUT"
@@ -99,24 +149,7 @@ jobs:
           targets = json.loads(pathlib.Path("targets.json").read_text(encoding="utf-8"))
           runners = targets.get("host_test_runners") or ["ubuntu-latest"]
 
-          py_entries = []
-          for runner in runners:
-              for test_file in sorted(pathlib.Path("server/tests").glob("test_*.py")):
-                  py_entries.append({
-                      "suite": test_file.stem,
-                      "os": runner,
-                      "workdir": "server",
-                      "kind": "pytest",
-                      "target": f"tests/{test_file.name}",
-                  })
-              for bench in sorted(pathlib.Path("benchmarks").glob("*benchmark*.py")):
-                  py_entries.append({
-                      "suite": bench.stem,
-                      "os": runner,
-                      "workdir": ".",
-                      "kind": "benchmark",
-                      "target": f"benchmarks/{bench.name}",
-                  })
+          py_entries = [{"os": runner} for runner in runners]
 
           apk_variants = targets["android_variants"]
           tv_emulators = [
@@ -301,7 +334,7 @@ jobs:
           fi
 
   python-tests:
-    name: Python (${{ matrix.os }} / ${{ matrix.suite }})
+    name: Python (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ${{ matrix.os }}
@@ -319,19 +352,18 @@ jobs:
           enable-cache: true
           python-version: "3.11"
 
-      - name: Run ${{ matrix.suite }}
-        working-directory: ${{ matrix.workdir }}
+      - name: Run Python test suites
+        working-directory: server
         shell: bash
-        env:
-          SUITE_KIND: ${{ matrix.kind }}
-          SUITE_TARGET: ${{ matrix.target }}
+        run: uv run --with numpy --with pytest --with pytest-xdist pytest -n auto tests/ -v
+
+      - name: Run Python benchmarks
+        shell: bash
         run: |
           set -euo pipefail
-          if [ "$SUITE_KIND" = "pytest" ]; then
-            uv run --with numpy --with pytest --with pytest-xdist pytest -n auto "$SUITE_TARGET" -v
-          else
-            uv run --with numpy python "$SUITE_TARGET"
-          fi
+          for bench in benchmarks/*benchmark*.py; do
+            uv run --with numpy python "$bench"
+          done
 
   kotlin-replay-tests:
     name: Kotlin DSP & pipeline replay E2E
@@ -404,12 +436,10 @@ jobs:
           javap -p -s /tmp/kt_e2e/local/tvvoice/MicroWakeNative.class | grep -q 'nativeFeed(long, byte\[\], int, int, float\[\], int\[\])'
 
   android-kotlin-build:
-    name: Android 35 Kotlin compilation & release DEX check
+    name: Android Gradle Kotlin & Compose compile check
     needs: changes
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
-    env:
-      KOTLIN_VERSION: "2.1.20"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -421,70 +451,40 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Cache Kotlin compiler & Vosk/JNA compile stubs
+      - name: Cache Gradle wrapper and dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.local/kotlinc
-            ~/.cache/tvvoice-android-deps
-          key: android-kt-deps-v1-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-v1-${{ runner.os }}-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-v1-${{ runner.os }}-
 
-      - name: Prepare Kotlin compiler & Vosk/JNA compile dependencies
+      - name: Ensure Android SDK 37 platform is installed
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.local/kotlinc/bin/kotlinc" ]; then
-            curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
-              -o /tmp/kotlinc.zip
-            mkdir -p "$HOME/.local"
-            unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
-            rm -f /tmp/kotlinc.zip
-          fi
-          mkdir -p "$HOME/.cache/tvvoice-android-deps"
-          if [ ! -f "$HOME/.cache/tvvoice-android-deps/vosk.jar" ]; then
-            curl -sSfL "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.aar" \
-              -o /tmp/vosk.aar
-            unzip -p /tmp/vosk.aar classes.jar > "$HOME/.cache/tvvoice-android-deps/vosk.jar"
-            rm -f /tmp/vosk.aar
-          fi
-          if [ ! -f "$HOME/.cache/tvvoice-android-deps/jna.jar" ]; then
-            curl -sSfL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar" \
-              -o "$HOME/.cache/tvvoice-android-deps/jna.jar"
-          fi
-
-      - name: Compile all Android Kotlin sources and verify release DEX with D8
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.local/kotlinc/bin:$PATH"
           ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDK_JAR="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
-          D8_BIN="$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -n 1)"
-          echo "Using SDK: $SDK_JAR and D8: $D8_BIN"
+          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-37.0"
+          fi
 
-          mkdir -p /tmp/android_classes /tmp/android_dex
-          kotlinc \
-            -jvm-target 1.8 \
-            -no-reflect \
-            -Xno-param-assertions \
-            -Xno-call-assertions \
-            -Xno-receiver-assertions \
-            -classpath "$SDK_JAR:$HOME/.cache/tvvoice-android-deps/vosk.jar:$HOME/.cache/tvvoice-android-deps/jna.jar" \
-            -d /tmp/android_classes \
-            android/*.kt
-
-          mapfile -t CLASS_FILES < <(find /tmp/android_classes -name '*.class' | sort)
-          "$D8_BIN" \
-            --release \
-            --min-api 30 \
-            --lib "$SDK_JAR" \
-            --output /tmp/android_dex \
-            "${CLASS_FILES[@]}" \
-            "$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
-            "$HOME/.cache/tvvoice-android-deps/vosk.jar" \
-            "$HOME/.cache/tvvoice-android-deps/jna.jar"
-
-          ls -lh /tmp/android_dex/classes*.dex
+      - name: Compile Android Kotlin & Compose sources via Gradle
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > res/raw/endpoint.txt
+          : > res/raw/token.txt
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci_ca.key -out res/raw/tvca.crt \
+            -days 1 -subj "/CN=TVVoice-CI" 2>/dev/null
+          chmod +x gradlew
+          ./gradlew --no-daemon compileReleaseKotlin
 
   android-release-artifacts:
     name: Build APK (${{ matrix.variant }})
@@ -494,8 +494,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.android_matrix) }}
-    env:
-      KOTLIN_VERSION: "2.1.20"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -507,35 +505,33 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Cache Kotlin compiler & Android native/Java dependencies
+      - name: Cache Gradle and offline Vosk model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.local/kotlinc
+            ~/.gradle/caches
+            ~/.gradle/wrapper
             ~/.cache/tvvoice-android-deps
-          key: android-kt-deps-v2-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+          key: gradle-apk-v1-${{ runner.os }}-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-apk-v1-${{ runner.os }}-
 
-      - name: Prepare Kotlin compiler & Vosk/JNA jars + native libs
+      - name: Ensure Android SDK 37 platform and Vosk model are ready
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.local/kotlinc/bin/kotlinc" ]; then
-            curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
-              -o /tmp/kotlinc.zip
-            mkdir -p "$HOME/.local"
-            unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
-            rm -f /tmp/kotlinc.zip
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-37.0"
           fi
           mkdir -p "$HOME/.cache/tvvoice-android-deps"
-          if [ ! -f "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" ]; then
-            curl -sSfL "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.aar" \
-              -o "$HOME/.cache/tvvoice-android-deps/vosk-android.aar"
-            unzip -p "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" classes.jar \
-              > "$HOME/.cache/tvvoice-android-deps/vosk.jar"
-          fi
-          if [ ! -f "$HOME/.cache/tvvoice-android-deps/jna.jar" ]; then
-            curl -sSfL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar" \
-              -o "$HOME/.cache/tvvoice-android-deps/jna.jar"
+          model="$HOME/.cache/tvvoice-android-deps/model.zip"
+          if [ ! -f "$model" ]; then
+            curl -fsSL https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip -o "$model"
           fi
 
       - name: Assemble signed APK for ${{ matrix.variant }}
@@ -547,32 +543,15 @@ jobs:
           MATRIX_VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/kotlinc/bin:$PATH"
-          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDK_JAR="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
-          BUILD_TOOLS="$(dirname "$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -n 1)")"
-
-          cp "$HOME/.cache/tvvoice-android-deps/vosk.jar" vosk.jar
-          cp "$HOME/.cache/tvvoice-android-deps/jna.jar" jna.jar
-          mkdir -p assets lib
-          model="$HOME/.cache/tvvoice-android-deps/model.zip"
-          if [ ! -f "$model" ]; then
-            curl -fsSL https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip -o "$model"
-          fi
-          cp "$model" assets/model.zip
-          for abi in $MATRIX_ABIS; do
-            mkdir -p "lib/$abi"
-            unzip -oqj "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" "jni/$abi/*.so" -d "lib/$abi"
-          done
-          # Stage empty raw config so fresh installs start unpaired and aapt2 links cleanly
+          mkdir -p assets
+          cp "$HOME/.cache/tvvoice-android-deps/model.zip" assets/model.zip
+          # Stage empty raw config so fresh installs start unpaired and resources link cleanly
           : > res/raw/endpoint.txt
           : > res/raw/token.txt
           openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci_ca.key -out res/raw/tvca.crt \
             -days 1 -subj "/CN=TVVoice-CI" 2>/dev/null
 
-          ANDROID_BUILD_TOOLS="$BUILD_TOOLS" \
-          ANDROID_SDK_JAR="$SDK_JAR" \
-          KOTLIN_STDLIB_JAR="$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
+          chmod +x gradlew build.sh
           TARGET_MIN_SDK="$MATRIX_MIN_SDK" \
           TARGET_ABIS="$MATRIX_ABIS" \
           OUTPUT_APK="tvvoice-${MATRIX_VARIANT}.apk" \
@@ -710,7 +689,7 @@ jobs:
           check_result "Prek linters & guards" "$RES_PREK" "true"
           check_result "Python tests & benchmarks" "$RES_PYTHON" "true"
           check_result "Kotlin DSP & pipeline replay E2E" "$RES_KOTLIN" "true"
-          check_result "Android 35 Kotlin compilation & DEX" "$RES_ANDROID_BUILD" "true"
+          check_result "Android Gradle Kotlin & Compose compile" "$RES_ANDROID_BUILD" "true"
           check_result "Android APK variant builds" "$RES_ANDROID_APKS" "true"
           check_result "Android APK emulator smoke tests" "$RES_ANDROID_SMOKE" "true"
           check_result "Docker host multi-arch builds" "$RES_DOCKER" "true"

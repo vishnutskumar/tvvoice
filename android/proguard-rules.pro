@@ -6,7 +6,19 @@
 -keep public class local.tvvoice.Recognizer
 -keep public class local.tvvoice.Shortcut
 -keep public class local.tvvoice.WakeService
+-keep public class local.tvvoice.WakeBootReceiver
 -keep public class local.tvvoice.Voice
+-keep public class local.tvvoice.SettingsActivity
+-keep public class local.tvvoice.HostSetupActivity
+
+# Keep Jetpack Compose / Composables UI internals safely under R8
+-dontwarn androidx.compose.**
+-dontwarn androidx.window.extensions.**
+-dontwarn androidx.window.sidecar.**
+-dontwarn com.composables.**
+-dontwarn com.composeunstyled.**
+-dontwarn org.jetbrains.compose.**
+-dontwarn kotlinx.coroutines.**
 
 # Preserve exact JNI bridge signatures for libmww_jni.so across all ARM ABIs
 -keep class local.tvvoice.MicroWakeNative {

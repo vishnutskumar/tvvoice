@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import orchestrators
 from capabilities import CapabilityRegistry
 from orchestrators import (
     SUPPORTED_ORCHESTRATORS,
@@ -261,6 +264,24 @@ class TestMultiOrchestratorSupport(unittest.TestCase):
             self.assertIn("--no-tools", captured["cmd"])
             self.assertIn("--thinking=low", captured["cmd"])
             self.assertTrue(any(arg.startswith("@") for arg in captured["cmd"]), "omp must pass @<image>")
+
+    def test_detect_host_accelerators_and_gpu_validation(self) -> None:
+        with mock.patch.object(orchestrators, "cuda_available", return_value=False):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TVVOICE_ASR_ENDPOINT": "http://host.docker.internal:8000/v1/audio/transcriptions",
+                    "TVVOICE_ASR_ACCELERATOR": "apple-ane",
+                },
+                clear=False,
+            ):
+                accels = orchestrators.detect_host_accelerators()
+                self.assertIn("apple-ane", accels)
+                # "gpu" validates cleanly whenever any accelerator is available
+                orchestrators.HostConfigStore.validate_asr_update(asr_device="gpu", verify_runtime=True)
+            with mock.patch.object(orchestrators, "detect_host_accelerators", return_value=[]):
+                with self.assertRaises(ValueError):
+                    orchestrators.HostConfigStore.validate_asr_update(asr_device="gpu", verify_runtime=True)
 
 
 if __name__ == "__main__":

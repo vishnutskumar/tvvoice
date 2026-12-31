@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -295,6 +297,35 @@ def cuda_available() -> bool:
         return False
 
 
+def detect_host_accelerators() -> list[str]:
+    """Return hardware accelerators visible inside this host process/container."""
+    found: list[str] = []
+    if cuda_available():
+        found.append("cuda")
+    if Path("/dev/kfd").exists():
+        found.append("rocm")
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        found.append("apple-ane")
+    accel_dir = Path("/dev/accel")
+    if accel_dir.is_dir() and any(accel_dir.iterdir()):
+        found.append("intel-npu")
+    dri_dir = Path("/dev/dri")
+    if dri_dir.is_dir() and any(dri_dir.glob("renderD*")):
+        found.append("drm-gpu")
+    if Path("/dev/rknpu").exists():
+        found.append("rockchip-npu")
+    if Path("/dev").is_dir() and any(Path("/dev").glob("hailo*")):
+        found.append("hailo-npu")
+    if Path("/dev").is_dir() and any(Path("/dev").glob("apex_*")):
+        found.append("coral-tpu")
+    if os.environ.get("TVVOICE_ASR_ENDPOINT", "").strip():
+        custom = os.environ.get("TVVOICE_ASR_ACCELERATOR", "").strip().lower()
+        tag = custom or "external"
+        if tag not in found:
+            found.append(tag)
+    return found
+
+
 def is_tool_installed(spec: OrchestratorSpec) -> bool:
     bin_name = os.environ.get("TVVOICE_ACP_BIN", spec.binary) if spec.id == "acp" else spec.binary
     return shutil.which(bin_name) is not None
@@ -426,11 +457,15 @@ class HostConfigStore:
                 )
         if asr_device is not None and asr_device.strip():
             dev = asr_device.strip().lower()
-            if dev not in ("auto", "cuda", "cpu"):
-                raise ValueError(f"Unsupported ASR device '{dev}' (choose auto, cuda, or cpu)")
+            if dev not in ("auto", "gpu", "cuda", "cpu"):
+                raise ValueError(f"Unsupported ASR device '{dev}' (choose auto, gpu, cuda, or cpu)")
             if verify_runtime and dev == "cuda" and not cuda_available():
                 raise ValueError(
                     "NVIDIA CUDA GPU is not available on this host. Keep 'auto' or select 'cpu'."
+                )
+            if verify_runtime and dev == "gpu" and not detect_host_accelerators():
+                raise ValueError(
+                    "No GPU or NPU accelerator is available on this host. Keep 'auto' or select 'cpu'."
                 )
 
     def saved_asr_model(self) -> str:
@@ -545,6 +580,7 @@ def describe_host_capabilities(
         "asr_device": asr_device,
         "asr_device_pref": active_store.saved_asr_device() or "auto",
         "cuda_available": has_cuda,
+        "accelerators": detect_host_accelerators(),
         "asr_model": effective_asr,
         "asr_status": asr_status,
         "asr_error": asr_error,

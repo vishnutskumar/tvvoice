@@ -30,7 +30,10 @@ internal class VoiceClient(context: Context) {
         val action: String,
         val actionData: JSONObject?,
         val question: String,
-        val error: String
+        val error: String,
+        val done: Boolean = true,
+        val waitMs: Int = 0,
+        val summary: String = ""
     )
 
     class BackendException(message: String) : IOException(message)
@@ -45,13 +48,15 @@ internal class VoiceClient(context: Context) {
         session: String,
         screenSnapshot: ScreenController.Snapshot?,
         activeConnection: AtomicReference<HttpURLConnection?>?,
-        transcriptListener: TranscriptListener?
+        transcriptListener: TranscriptListener?,
+        maxSteps: Int = VoiceSettingsStore.DEFAULT_AGENT_STEPS
     ): Response {
         val envelope = try {
             JSONObject().apply {
                 put("audio_b64", Base64.encodeToString(pcm, Base64.NO_WRAP))
                 put("apps", appsManifest)
                 put("session", session)
+                put("max_steps", maxSteps.coerceIn(1, 8))
                 if (screenSnapshot != null) {
                     put("screen", screenSnapshot.toJson())
                 }
@@ -97,20 +102,97 @@ internal class VoiceClient(context: Context) {
             if (status != 200) {
                 throw BackendException(parseErrorBody(rawBody, status))
             }
-            val json = JSONObject(rawBody)
-            return Response(
-                text = json.optString("text", "").trim(),
-                action = json.optString("action", ""),
-                actionData = json.optJSONObject("action_data"),
-                question = json.optString("question", ""),
-                error = json.optString("error", "")
-            )
+            return parseResponseJson(rawBody)
         } catch (_: JSONException) {
             throw BackendException("Invalid TV service response")
         } finally {
             activeConnection?.compareAndSet(connection, null)
             connection.disconnect()
         }
+    }
+
+    @Throws(IOException::class)
+    fun sendStep(
+        transcript: String,
+        appsManifest: JSONArray,
+        session: String,
+        screenSnapshot: ScreenController.Snapshot?,
+        step: Int,
+        maxSteps: Int,
+        history: JSONArray,
+        mediaPlaying: Boolean,
+        stuckHint: Boolean,
+        activeConnection: AtomicReference<HttpURLConnection?>?
+    ): Response {
+        val envelope = try {
+            JSONObject().apply {
+                put("transcript", transcript)
+                put("apps", appsManifest)
+                put("session", session)
+                put("step", step.coerceIn(1, 8))
+                put("max_steps", maxSteps.coerceIn(1, 8))
+                put("history", history)
+                put("media_playing", mediaPlaying)
+                put("stuck_hint", stuckHint)
+                if (screenSnapshot != null) {
+                    put("screen", screenSnapshot.toJson())
+                }
+            }
+        } catch (err: JSONException) {
+            throw IOException("Failed to encode agent step request", err)
+        }
+
+        val payload = envelope.toString().toByteArray(StandardCharsets.UTF_8)
+        val baseUrl = readBaseEndpoint()
+        val connection = LanTlsTrust.openConnection(
+            "$baseUrl/voice/step",
+            pinnedSha256 = settingsStore.resolveRelayCertPin(baseUrl)
+        )
+        activeConnection?.set(connection)
+        try {
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("Authorization", "Bearer ${readBearerToken()}")
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("X-Session", session)
+            connection.setRequestProperty(
+                HostConfigClient.API_VERSION_HEADER,
+                HostConfigClient.API_VERSION.toString()
+            )
+            connection.connectTimeout = CONNECT_TIMEOUT_MS
+            connection.readTimeout = READ_TIMEOUT_MS
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(payload.size)
+
+            connection.outputStream.use { it.write(payload) }
+
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val rawBody = readAll(stream)
+            if (status != 200) {
+                throw BackendException(parseErrorBody(rawBody, status))
+            }
+            return parseResponseJson(rawBody)
+        } catch (_: JSONException) {
+            throw BackendException("Invalid TV service response")
+        } finally {
+            activeConnection?.compareAndSet(connection, null)
+            connection.disconnect()
+        }
+    }
+
+    @Throws(JSONException::class)
+    private fun parseResponseJson(rawBody: String): Response {
+        val json = JSONObject(rawBody)
+        return Response(
+            text = json.optString("text", "").trim(),
+            action = json.optString("action", ""),
+            actionData = json.optJSONObject("action_data"),
+            question = json.optString("question", ""),
+            error = json.optString("error", ""),
+            done = json.optBoolean("done", true),
+            waitMs = json.optInt("wait_ms", 0).coerceIn(0, 3000),
+            summary = json.optString("summary", "").trim()
+        )
     }
 
     fun sendPartial(

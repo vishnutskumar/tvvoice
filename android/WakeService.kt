@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -461,6 +462,23 @@ class WakeService : Service() {
         @Volatile
         private var pendingFocusLease: PlaybackFocusController.FocusLease? = null
         private val focusLock = Any()
+
+        internal fun isRunning(): Boolean = sharedHandoff != null
+
+        internal fun ensureStarted(context: Context) {
+            if (isRunning()) return
+            if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            if (!VoiceSettingsStore(context).load().privacy.handsFreeWake) return
+            try {
+                context.startForegroundService(Intent(context, WakeService::class.java))
+            } catch (err: IllegalStateException) {
+                Log.w("TVWake", "Deferred WakeService start: ${err.message}")
+            }
+        }
 
         internal fun attachHandsFreeSession(maxCommandDurationMs: Long): ContinuousHandoffBuffer.AttachedSession? =
             sharedHandoff?.attach(SystemClock.elapsedRealtime(), maxCommandDurationMs)

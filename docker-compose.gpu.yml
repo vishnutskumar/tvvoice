@@ -1,5 +1,6 @@
-# Optional NVIDIA GPU overlay for Linux & Windows WSL2 hosts with NVIDIA Container Toolkit.
-# Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+# NVIDIA GPU overlay for Linux & Windows WSL2 hosts with NVIDIA Container Toolkit.
+# Automatically enabled by ./scripts/start-host.sh when an NVIDIA GPU is present,
+# or manually via: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 services:
   tvvoice:
     deploy:
@@ -7,5 +8,5 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              count: all
               capabilities: [gpu]
