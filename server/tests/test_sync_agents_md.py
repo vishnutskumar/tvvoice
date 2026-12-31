@@ -78,8 +78,30 @@ class TestSyncAgentsMd(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CI": "true"}, clear=False):
             self.assertFalse(sync_agents_md._llm_enabled([]))
         with mock.patch.dict(os.environ, {"TVVOICE_AGENTS_CLI": "agy"}, clear=False):
-            selected = sync_agents_md.select_candidate_clis(which_fn=lambda b: f"/usr/bin/{b}")
-            self.assertEqual(selected[0].id, "agy")
+            selected = sync_agents_md.select_candidate_clis(which_fn=lambda b: f"C:\\Tools\\{b}.cmd")
+            self.assertEqual(selected[0][0].id, "agy")
+            self.assertEqual(selected[0][1], "C:\\Tools\\agy.cmd")
+
+        captured_cmd: list[str] = []
+
+        def fake_win_runner(cmd, **_kwargs):
+            captured_cmd.extend(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="# `scripts/` — Win\n\n## What & Why\n\n- Works on Windows.\n", stderr=""
+            )
+
+        codex_spec = sync_agents_md.CHEAP_AGENT_CLIS[0]
+        prose, used = sync_agents_md.draft_prose_with_any_agent(
+            "scripts",
+            "",
+            ["start-host.sh"],
+            "",
+            candidates=[(codex_spec, "C:\\Tools\\codex.cmd")],
+            runner=fake_win_runner,
+        )
+        self.assertEqual(used, "codex")
+        self.assertEqual(captured_cmd[0], "C:\\Tools\\codex.cmd")
+        assert prose is not None
 
 
 if __name__ == "__main__":

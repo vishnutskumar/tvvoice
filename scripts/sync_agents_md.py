@@ -131,10 +131,12 @@ def tracked_files() -> list[str]:
     out = subprocess.check_output(
         ["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     paths: list[str] = []
     for line in out.splitlines():
-        p = line.strip()
+        p = line.strip().replace("\\", "/")
         if not p:
             continue
         if (ROOT / p).exists():
@@ -148,8 +150,10 @@ def staged_changed_files() -> list[str]:
         out = subprocess.check_output(
             ["git", "-C", str(ROOT), "diff", "--cached", "--name-only", "--diff-filter=ACMRD"],
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-        return [line.strip() for line in out.splitlines() if line.strip()]
+        return [line.strip().replace("\\", "/") for line in out.splitlines() if line.strip()]
     except subprocess.SubprocessError:
         return []
 
@@ -313,13 +317,18 @@ def _build_llm_prompt(rel_dir: str, existing_prose: str, dir_files: list[str], d
     )
 
 
-def select_candidate_clis(which_fn=shutil.which) -> list[AgentCliSpec]:
-    """Return installed cheap-model agent CLIs, honoring optional TVVOICE_AGENTS_CLI preference."""
+def select_candidate_clis(which_fn=shutil.which) -> list[tuple[AgentCliSpec, str]]:
+    """Return installed (spec, resolved_executable) pairs across Windows, macOS, and Linux."""
     preferred = os.environ.get("TVVOICE_AGENTS_CLI", "").strip().lower()
     ordered = list(CHEAP_AGENT_CLIS)
     if preferred:
         ordered.sort(key=lambda spec: (0 if spec.id == preferred else 1))
-    return [spec for spec in ordered if which_fn(spec.binary)]
+    resolved_list: list[tuple[AgentCliSpec, str]] = []
+    for spec in ordered:
+        resolved = which_fn(spec.binary)
+        if resolved:
+            resolved_list.append((spec, resolved))
+    return resolved_list
 
 
 def draft_prose_with_any_agent(
@@ -328,15 +337,19 @@ def draft_prose_with_any_agent(
     dir_files: list[str],
     diff_summary: str,
     *,
-    candidates: list[AgentCliSpec] | None = None,
+    candidates: list[AgentCliSpec] | list[tuple[AgentCliSpec, str]] | None = None,
     runner=subprocess.run,
     timeout_s: int = 35,
 ) -> tuple[str | None, str | None]:
     """Try each installed cheap-model agent CLI in order until one produces valid AGENTS.md prose."""
     prompt = _build_llm_prompt(rel_dir, existing_prose, dir_files, diff_summary)
-    clis = candidates if candidates is not None else select_candidate_clis()
-    for spec in clis:
-        cmd = list(spec.command)
+    if candidates is None:
+        resolved_clis = select_candidate_clis()
+    else:
+        resolved_clis = [item if isinstance(item, tuple) else (item, item.binary) for item in candidates]
+    for spec, exe in resolved_clis:
+        # Use the resolved executable path so Windows .cmd/.exe npm shims run without shell=True.
+        cmd = [exe, *spec.command[1:]]
         stdin_text: str | None = prompt if spec.prompt_via_stdin else None
         if not spec.prompt_via_stdin:
             cmd.append(prompt)
@@ -346,6 +359,8 @@ def draft_prose_with_any_agent(
                 input=stdin_text,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_s,
                 cwd=str(ROOT),
                 check=False,
@@ -375,10 +390,18 @@ def _staged_diff_stat(rel_dir: str) -> str:
         out = subprocess.check_output(
             ["git", "-C", str(ROOT), "diff", "--cached", "--stat", "--", rel_dir],
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         return out.strip()[:1200]
     except subprocess.SubprocessError:
         return ""
+
+
+def _write_lf(path: Path, text: str) -> None:
+    """Write UTF-8 LF text consistently on Windows, macOS, and Linux."""
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
 
 
 def main(argv: list[str]) -> int:
@@ -424,7 +447,7 @@ def main(argv: list[str]) -> int:
             if not base_text.endswith("\n"):
                 base_text += "\n"
             if not check_only:
-                agents_path.write_text(base_text, encoding="utf-8")
+                _write_lf(agents_path, base_text)
             suffix = f"created via {agent_used}" if agent_used else "created"
             modified.append(f"{rel_agents} ({suffix})")
         else:
@@ -445,7 +468,7 @@ def main(argv: list[str]) -> int:
                 new_content += "\n"
             if new_content != old_content:
                 if not check_only:
-                    agents_path.write_text(new_content, encoding="utf-8")
+                    _write_lf(agents_path, new_content)
                 suffix = f"updated via {agent_used}" if agent_used else "updated"
                 modified.append(f"{rel_agents} ({suffix})")
 
@@ -458,7 +481,7 @@ def main(argv: list[str]) -> int:
             new_root += "\n"
         if new_root != old_root:
             if not check_only:
-                root_agents.write_text(new_root, encoding="utf-8")
+                _write_lf(root_agents, new_root)
             modified.append("AGENTS.md (updated routing)")
 
     if modified:

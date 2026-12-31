@@ -125,7 +125,7 @@ repos:
 
       - id: sync-agents-md
         name: Sync per-folder AGENTS.md guides and routing table
-        entry: python3 scripts/sync_agents_md.py
-        language: system
+        entry: python scripts/sync_agents_md.py
+        language: python
         pass_filenames: false
         always_run: true
