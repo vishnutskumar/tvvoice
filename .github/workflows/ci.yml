@@ -592,6 +592,7 @@ jobs:
     needs: [changes, android-release-artifacts]
     if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.emulator_matrix) }}
