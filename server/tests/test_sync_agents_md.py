@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,6 +14,7 @@ SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "sync_agents_md.
 _SPEC = importlib.util.spec_from_file_location("sync_agents_md", SCRIPT_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 sync_agents_md = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = sync_agents_md
 _SPEC.loader.exec_module(sync_agents_md)
 
 
