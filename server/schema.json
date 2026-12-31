@@ -8,6 +8,8 @@
       "type": "string",
       "enum": [
         "app",
+        "close_app",
+        "app_settings",
         "app_search",
         "youtube_video",
         "nuvio_movie",

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from pathlib import Path
 
 from androidtvremote2 import AndroidTVRemote
 
@@ -19,12 +18,13 @@ from remote_v2 import (
     ATVR2_CONTROL_PORT,
     JsonPairingStore,
     PairingRecord,
+    default_pairings_dir,
     fetch_peer_cert_sha256,
 )
 
 
 async def pair(host: str, tv_id: str) -> None:
-    store_dir = Path(__file__).resolve().parent / "remote_pairings"
+    store_dir = default_pairings_dir()
     store_dir.mkdir(parents=True, exist_ok=True)
     certfile = store_dir / f"{tv_id}_cert.pem"
     keyfile = store_dir / f"{tv_id}_key.pem"

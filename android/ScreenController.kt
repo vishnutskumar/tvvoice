@@ -82,16 +82,21 @@ internal class ScreenController {
 
     fun isReady(): Boolean = Shortcut.current() != null
 
-    /** Captures active-app UI tree and an optional scaled JPEG screenshot. Safe off main thread. */
-    fun captureSnapshot(): Snapshot? {
+    /** Captures active-app UI tree and/or scaled JPEG screenshot per [PrivacyPolicy]. Safe off main thread. */
+    fun captureSnapshot(includeUiTree: Boolean = true, includeScreenshot: Boolean = true): Snapshot? {
+        if (!includeUiTree && !includeScreenshot) return null
         val service = Shortcut.current() ?: return null
         val metrics = service.resources.displayMetrics
         val width = maxOf(1, metrics.widthPixels)
         val height = maxOf(1, metrics.heightPixels)
 
         val nodes = ArrayList<UiNode>()
-        val fgPackage = collectUiNodes(service, width, height, nodes)
-        val jpeg = captureScreenshotJpeg(service)
+        val fgPackage = if (includeUiTree) {
+            collectUiNodes(service, width, height, nodes)
+        } else {
+            ForegroundAppResolver.resolveForegroundPackage(service).orEmpty()
+        }
+        val jpeg = if (includeScreenshot) captureScreenshotJpeg(service) else null
 
         if (nodes.isEmpty() && (jpeg == null || jpeg.isEmpty())) return null
         Log.i("TVVoice", "Screen snapshot: pkg=$fgPackage nodes=${nodes.size} jpegBytes=${jpeg?.size ?: 0}")

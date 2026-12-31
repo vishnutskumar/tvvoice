@@ -1,0 +1,56 @@
+{
+  "android_variants": [
+    {
+      "variant": "android30-fireos8-armeabi-v7a",
+      "min_sdk": "30",
+      "abis": "armeabi-v7a"
+    },
+    {
+      "variant": "android30-fireos8-arm64-v8a",
+      "min_sdk": "30",
+      "abis": "arm64-v8a"
+    },
+    {
+      "variant": "android33-arm64-v8a",
+      "min_sdk": "33",
+      "abis": "arm64-v8a"
+    },
+    {
+      "variant": "universal-android-firetv",
+      "min_sdk": "30",
+      "abis": "armeabi-v7a arm64-v8a"
+    }
+  ],
+  "host_docker_platforms": [
+    "linux/amd64",
+    "linux/arm64"
+  ],
+  "host_test_runners": [
+    "ubuntu-latest",
+    "ubuntu-24.04-arm",
+    "macos-15-intel",
+    "macos-15",
+    "windows-2025"
+  ],
+  "android_tv_emulators": [
+    {
+      "api": 30,
+      "image": "android-tv",
+      "abi": "x86"
+    },
+    {
+      "api": 33,
+      "image": "google-tv",
+      "abi": "x86"
+    },
+    {
+      "api": 36,
+      "image": "google-tv",
+      "abi": "x86_64"
+    }
+  ],
+  "android_arm_emulator": {
+    "image": "google_apis",
+    "abi": "x86_64"
+  }
+}

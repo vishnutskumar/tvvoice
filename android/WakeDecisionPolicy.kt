@@ -58,11 +58,23 @@ internal class WakeDecisionPolicy {
     /**
      * Evaluates word-level lattice tokens against acoustic timing and confidence bounds.
      * [voskZeroSample] maps Vosk's cumulative timestamps onto the absolute capture timeline.
+     * When [playbackActive] is true (standard Android AudioManager.isMusicActive), stricter
+     * confidence thresholds apply and split/MBR fallbacks are disabled to prevent TV dialogue
+     * from falsely pausing playback.
      */
-    fun evaluateFinal(words: List<WordToken>?, voskZeroSample: Long, hadStablePartial: Boolean): Decision {
+    fun evaluateFinal(
+        words: List<WordToken>?,
+        voskZeroSample: Long,
+        hadStablePartial: Boolean,
+        playbackActive: Boolean = false
+    ): Decision {
         if (words.isNullOrEmpty()) {
             return Decision(accepted = false, reason = "empty", endSec = -1.0)
         }
+
+        val minHeyConf = if (playbackActive) 0.60 else 0.35
+        val minTvConf = if (playbackActive) 0.85 else 0.65
+        val minSumConf = if (playbackActive) 1.50 else 1.15
 
         for (i in 0 until words.size - 1) {
             val hey = words[i]
@@ -72,7 +84,7 @@ internal class WakeDecisionPolicy {
             val gap = tv.startSec - hey.endSec
             lastHeyEndSample = -1L
             return if (tvDur in 0.15..1.2 && gap in -0.05..0.55 &&
-                hey.conf >= 0.35 && tv.conf >= 0.65 && (hey.conf + tv.conf) >= 1.15
+                hey.conf >= minHeyConf && tv.conf >= minTvConf && (hey.conf + tv.conf) >= minSumConf
             ) {
                 Decision(accepted = true, reason = "hey-tv", endSec = tv.endSec)
             } else {
@@ -80,15 +92,21 @@ internal class WakeDecisionPolicy {
                     accepted = false,
                     reason = String.format(
                         Locale.US,
-                        "rejected-hey-tv(dur=%.2f,gap=%.2f,conf=%.2f/%.2f)",
+                        "rejected-hey-tv(dur=%.2f,gap=%.2f,conf=%.2f/%.2f,pb=%b)",
                         tvDur,
                         gap,
                         hey.conf,
-                        tv.conf
+                        tv.conf,
+                        playbackActive
                     ),
                     endSec = -1.0
                 )
             }
+        }
+
+        if (playbackActive) {
+            lastHeyEndSample = -1L
+            return Decision(accepted = false, reason = "playback-strict-other", endSec = -1.0)
         }
 
         // MBR-rescored "[unk] tv" immediately following a confirmed 300 ms "hey tv" partial.

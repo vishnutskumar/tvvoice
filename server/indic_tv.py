@@ -21,6 +21,14 @@ from capabilities import CapabilityRegistry
 from catalog import CatalogError
 from dialogue import DialogueManager, evaluate_turn_state
 from dpad import Delivery, DpadError, validate_keys
+from host_auth import HOST_AUTH_MANAGER, save_profile_api_key
+from orchestrators import (
+    HOST_API_VERSION,
+    HOST_CONFIG_STORE,
+    MIN_SUPPORTED_CLIENT_API_VERSION,
+    check_client_api_version,
+    describe_host_capabilities,
+)
 from planner import PlanningError, ScreenContext
 from remote_v2 import RemoteV2DpadExecutor
 
@@ -30,17 +38,37 @@ MAX_PCM_BYTES = 384_000
 ASR_WATCHDOG_S = 15.0
 SOCKET_TIMEOUT_S = 12.0
 
+
+def _default_log_path() -> str:
+    explicit = os.environ.get("TVVOICE_LOG_PATH", "").strip()
+    if explicit:
+        return explicit
+    data_dir = os.environ.get("TVVOICE_DATA_DIR", "").strip()
+    if data_dir:
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        return str(Path(data_dir) / "transcripts.jsonl")
+    return "transcripts.jsonl"
+
+
 log = logging.getLogger("tvvoice")
 log.setLevel(logging.INFO)
 if not log.handlers:
     log.addHandler(
-        RotatingFileHandler("transcripts.jsonl", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        RotatingFileHandler(_default_log_path(), maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     )
 
 asr_lock = threading.Lock()
+_asr_reload_lock = threading.Lock()
+_asr_reload_gen = 0
+_asr_reload_worker_running = False
+_asr_reload_pending: tuple[int, str, str | None] | None = None
 dialogue_manager = DialogueManager()
 dpad_executor = RemoteV2DpadExecutor()
 model: WhisperModel | None = None
+active_asr_device: str = "unknown"
+active_asr_model: str = ""
+active_asr_status: str = "ready"
+active_asr_error: str = ""
 
 
 def expire_stuck_asr() -> None:
@@ -56,7 +84,27 @@ def _whisper_language() -> str | None:
     return raw
 
 
-def transcribe(pcm_bytes: bytes) -> str:
+def build_asr_hotwords(registry: CapabilityRegistry | None, max_apps: int = 40) -> str | None:
+    """Build dynamic Whisper hotwords from installed TV app labels (zero hardcoded app names)."""
+    if registry is None:
+        return None
+    seen: set[str] = set()
+    labels: list[str] = []
+    for app in registry.all_apps():
+        label = app.label.strip()
+        if not label or len(label) > 40:
+            continue
+        folded = label.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        labels.append(label)
+        if len(labels) >= max_apps:
+            break
+    return ", ".join(labels) if labels else None
+
+
+def transcribe(pcm_bytes: bytes, hotwords: str | None = None) -> str:
     """Run normalized Whisper inference serialized on GPU with an inference-only deadlock watchdog."""
     assert model is not None
     audio, pre_norm_active_rms = normalize_utterance(pcm_bytes)
@@ -64,35 +112,39 @@ def transcribe(pcm_bytes: bytes) -> str:
         return ""
     lang = _whisper_language()
 
+    def _run(use_vad: bool) -> list[Any]:
+        kwargs: dict[str, Any] = {
+            "language": lang,
+            "beam_size": 3,
+            "temperature": (0.0, 0.2),
+            "condition_on_previous_text": False,
+            "vad_filter": use_vad,
+        }
+        if use_vad:
+            kwargs["vad_parameters"] = {
+                "threshold": 0.35,
+                "min_speech_duration_ms": 120,
+                "min_silence_duration_ms": 350,
+                "speech_pad_ms": 250,
+            }
+        if hotwords:
+            kwargs["hotwords"] = hotwords
+        try:
+            segs, _ = model.transcribe(audio, **kwargs)
+        except TypeError:
+            kwargs.pop("hotwords", None)
+            segs, _ = model.transcribe(audio, **kwargs)
+        return list(segs)
+
     with asr_lock:
         watchdog = threading.Timer(ASR_WATCHDOG_S, expire_stuck_asr)
         watchdog.daemon = True
         watchdog.start()
         try:
-            segments, _ = model.transcribe(
-                audio,
-                language=lang,
-                beam_size=3,
-                temperature=(0.0, 0.2),
-                condition_on_previous_text=False,
-                vad_filter=True,
-                vad_parameters=dict(
-                    threshold=0.35,
-                    min_speech_duration_ms=120,
-                    min_silence_duration_ms=350,
-                    speech_pad_ms=250,
-                ),
-            )
+            segments = _run(use_vad=True)
             text = " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.70 and s.text.strip())
             if not text and should_retry_without_vad(pre_norm_active_rms):
-                segments, _ = model.transcribe(
-                    audio,
-                    language=lang,
-                    beam_size=3,
-                    temperature=(0.0, 0.2),
-                    condition_on_previous_text=False,
-                    vad_filter=False,
-                )
+                segments = _run(use_vad=False)
                 text = " ".join(
                     s.text.strip() for s in segments if s.no_speech_prob < 0.75 and s.text.strip()
                 )
@@ -179,22 +231,111 @@ class SpeechHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-TVVoice-API-Version", str(HOST_API_VERSION))
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
+    def _reject_if_incompatible_api(self) -> bool:
+        err = check_client_api_version(self.headers.get("X-TVVoice-API-Version"))
+        if err is None:
+            return False
+        payload = json.dumps(
+            {
+                "text": "",
+                "action": "",
+                "action_data": {},
+                "error": err,
+                "question": "",
+                "api_version": HOST_API_VERSION,
+                "upgrade_required": True,
+            }
+        ).encode("utf-8")
+        self.send_response(426)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-TVVoice-API-Version", str(HOST_API_VERSION))
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        return True
+
     def do_GET(self) -> None:
         if self.path == "/health":
-            payload = json.dumps({"status": "ready"}).encode("utf-8")
+            is_authed = self.headers.get("X-TVVoice-Authenticated") == "1"
+            health_body: dict[str, Any] = {
+                "status": "ready",
+                "api_version": HOST_API_VERSION,
+                "min_client_api_version": MIN_SUPPORTED_CLIENT_API_VERSION,
+            }
+            if is_authed:
+                cfg = HOST_CONFIG_STORE.resolve_config()
+                health_body.update(
+                    {
+                        "platform": sys.platform,
+                        "orchestrator": cfg.name,
+                        "model": cfg.model or "",
+                        "reasoning_effort": cfg.reasoning_effort,
+                        "subscription_profile": cfg.subscription_profile,
+                        "asr_device": active_asr_device,
+                        "asr_model": active_asr_model,
+                    }
+                )
+            payload = json.dumps(health_body).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-TVVoice-API-Version", str(HOST_API_VERSION))
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if self._reject_if_incompatible_api():
+            return
+        if self.path == "/config":
+            payload = json.dumps(
+                describe_host_capabilities(
+                    asr_device=active_asr_device,
+                    asr_model=active_asr_model,
+                    asr_status=active_asr_status,
+                    asr_error=active_asr_error,
+                ),
+                ensure_ascii=False,
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
             return
+        if self.path.startswith("/auth/status"):
+            from urllib.parse import parse_qs, urlparse
+
+            qs = parse_qs(urlparse(self.path).query)
+            cfg = HOST_CONFIG_STORE.resolve_config()
+            orch = (qs.get("orchestrator") or [cfg.name])[0]
+            prof = (qs.get("profile") or [cfg.subscription_profile])[0]
+            try:
+                payload = json.dumps(HOST_AUTH_MANAGER.get_status(orch, prof), ensure_ascii=False).encode(
+                    "utf-8"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except ValueError as err:
+                return self._send_json_error(422, str(err))
+            return
         self._send_json_error(404, "Not found")
 
     def do_POST(self) -> None:
+        if self._reject_if_incompatible_api():
+            return
+        if self.path == "/config":
+            return self._handle_config_update()
+        if self.path == "/auth/start":
+            return self._handle_auth_start()
+        if self.path == "/auth/key":
+            return self._handle_auth_key()
         if self.path == "/dpad":
             return self._handle_dpad()
         if self.path == "/partial":
@@ -226,6 +367,109 @@ class SpeechHandler(BaseHTTPRequestHandler):
             return self._send_json_error(400, str(err))
 
         self._process_request(pcm, registry, session, screen)
+
+    def _handle_auth_start(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            cfg = HOST_CONFIG_STORE.resolve_config()
+            orch = body.get("orchestrator") or cfg.name
+            prof = body.get("subscription_profile") or cfg.subscription_profile
+            status = HOST_AUTH_MANAGER.start_device_login(orch, prof)
+            payload = json.dumps(status, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except ValueError as err:
+            return self._send_json_error(422, str(err))
+        except Exception:
+            return self._send_json_error(500, "Failed to start host login")
+
+    def _handle_auth_key(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not (2 <= length <= 8192):
+                return self._send_json_error(400, "Invalid payload size")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            cfg = HOST_CONFIG_STORE.resolve_config()
+            orch = body.get("orchestrator") or cfg.name
+            prof = body.get("subscription_profile") or cfg.subscription_profile
+            api_key = str(body.get("api_key", ""))
+            env_name = save_profile_api_key(orch, prof, api_key)
+            status = HOST_AUTH_MANAGER.get_status(orch, prof)
+            status["saved_env_var"] = env_name
+            payload = json.dumps(status, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except ValueError as err:
+            return self._send_json_error(422, str(err))
+        except Exception:
+            return self._send_json_error(500, "Failed to save host API key")
+
+    def _handle_config_update(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._send_json_error(400, "Invalid Content-Length")
+        if not (2 <= length <= 16384):
+            return self._send_json_error(400, "Config payload out of bounds")
+        try:
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+            if not isinstance(body, dict):
+                return self._send_json_error(400, "Invalid config payload")
+            requested_asr = body.get("asr_model")
+            requested_dev = body.get("asr_device")
+            wants_asr_reload = (isinstance(requested_asr, str) and requested_asr.strip()) or (
+                isinstance(requested_dev, str) and requested_dev.strip()
+            )
+            # Validate asr_model/asr_device against runtime constraints, but only persist
+            # non-ASR fields immediately; ASR fields persist once load_whisper_model succeeds.
+            if wants_asr_reload:
+                HOST_CONFIG_STORE.validate_asr_update(
+                    asr_model=requested_asr,
+                    asr_device=requested_dev,
+                    verify_runtime=True,
+                )
+            HOST_CONFIG_STORE.update(
+                orchestrator=body.get("orchestrator"),
+                model=body.get("model"),
+                reasoning_effort=body.get("reasoning_effort"),
+                subscription_profile=body.get("subscription_profile"),
+                verify_runtime=True,
+            )
+            if wants_asr_reload:
+                schedule_asr_reload(
+                    requested_asr.strip()
+                    if isinstance(requested_asr, str) and requested_asr.strip()
+                    else active_asr_model,
+                    requested_dev.strip().lower()
+                    if isinstance(requested_dev, str) and requested_dev.strip()
+                    else None,
+                )
+            payload = json.dumps(
+                describe_host_capabilities(
+                    asr_device=active_asr_device,
+                    asr_model=active_asr_model,
+                    asr_status=active_asr_status,
+                    asr_error=active_asr_error,
+                ),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except ValueError as err:
+            return self._send_json_error(422, str(err))
+        except Exception:
+            return self._send_json_error(500, "Failed to update host config")
 
     def _handle_dpad(self) -> None:
         try:
@@ -315,8 +559,9 @@ class SpeechHandler(BaseHTTPRequestHandler):
             pass
 
         start = time.perf_counter()
+        hotwords = build_asr_hotwords(registry)
         try:
-            text = transcribe(pcm)
+            text = transcribe(pcm, hotwords=hotwords)
         except Exception:
             logging.exception("Transcription failed")
             return self._send_json_error(503, "Speech recognition unavailable")
@@ -364,22 +609,200 @@ class SpeechHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(response, ensure_ascii=False).encode("utf-8"))
 
 
+def resolve_asr_config(device_override: str | None = None) -> dict[str, Any]:
+    """Resolve cross-platform Whisper device, compute type, model, and cache directory."""
+    saved_dev = HOST_CONFIG_STORE.saved_asr_device()
+    raw_device = (
+        (device_override or saved_dev or os.environ.get("TVVOICE_ASR_DEVICE", "auto")).strip().lower()
+    )
+    if raw_device == "auto":
+        try:
+            import ctranslate2
+
+            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except Exception:
+            device = "cpu"
+    else:
+        device = raw_device
+
+    default_compute = "float16" if device == "cuda" else "int8"
+    compute_type = os.environ.get("TVVOICE_ASR_COMPUTE", "").strip() or default_compute
+    default_model = "large-v3-turbo" if device == "cuda" else "small.en"
+    saved_model = HOST_CONFIG_STORE.saved_asr_model()
+    model_name = saved_model or os.environ.get("TVVOICE_ASR_MODEL", "").strip() or default_model
+
+    data_dir = os.environ.get("TVVOICE_DATA_DIR", "").strip()
+    default_models = str(Path(data_dir) / "models") if data_dir else "models"
+    models_dir = os.environ.get("TVVOICE_MODELS_DIR", "").strip() or default_models
+    local_only = os.environ.get("TVVOICE_ASR_LOCAL_ONLY", "").strip().lower() in ("1", "true", "yes")
+    return {
+        "model_name": model_name,
+        "requested_device": raw_device,
+        "device": device,
+        "compute_type": compute_type,
+        "download_root": models_dir,
+        "local_files_only": local_only,
+    }
+
+
+def _safe_contained_model_dir(root_dir: str, model_name: str) -> Path | None:
+    if not root_dir or not model_name:
+        return None
+    if Path(model_name).is_absolute() or model_name.startswith(("/", "\\")) or ".." in Path(model_name).parts:
+        return None
+    base = Path(root_dir).resolve()
+    candidate = (base / model_name).resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    return candidate
+
+
+def _resolve_model_source(model_name: str, models_dir: str) -> tuple[str, bool]:
+    """Use pre-baked container model directory offline when present, else cache in models_dir."""
+    bundled_root = os.environ.get("TVVOICE_BUNDLED_MODELS_DIR", "").strip()
+    candidate = _safe_contained_model_dir(bundled_root, model_name)
+    if candidate is not None and (candidate / "model.bin").is_file():
+        return str(candidate), True
+    direct = _safe_contained_model_dir(models_dir, model_name)
+    if direct is not None and (direct / "model.bin").is_file():
+        return str(direct), True
+    return model_name, False
+
+
+def load_whisper_model(cfg: dict[str, Any]) -> tuple[WhisperModel, str, str]:
+    """Load WhisperModel with bundled-model lookup and automatic CUDA-to-CPU fallback."""
+    requested_device = (
+        str(cfg.get("requested_device") or os.environ.get("TVVOICE_ASR_DEVICE", "auto")).strip().lower()
+    )
+    explicit_model = os.environ.get("TVVOICE_ASR_MODEL", "").strip()
+    src, is_bundled = _resolve_model_source(str(cfg["model_name"]), str(cfg["download_root"]))
+    try:
+        loaded = WhisperModel(
+            src,
+            device=cfg["device"],
+            compute_type=cfg["compute_type"],
+            download_root=cfg["download_root"],
+            local_files_only=True if is_bundled else cfg["local_files_only"],
+        )
+        return loaded, str(cfg["device"]), str(cfg["model_name"])
+    except Exception as exc:
+        if requested_device != "auto" or cfg["device"] == "cpu":
+            raise
+        fallback_model = explicit_model or "small.en"
+        fb_src, fb_bundled = _resolve_model_source(fallback_model, str(cfg["download_root"]))
+        logging.warning(
+            "CUDA Whisper initialization failed (%s); falling back to CPU int8 (%s)",
+            exc,
+            fallback_model,
+        )
+        loaded = WhisperModel(
+            fb_src,
+            device="cpu",
+            compute_type="int8",
+            download_root=cfg["download_root"],
+            local_files_only=True if fb_bundled else cfg["local_files_only"],
+        )
+        return loaded, "cpu", fallback_model
+
+
+def _asr_reload_loop() -> None:
+    global model, active_asr_device, active_asr_model, active_asr_status, active_asr_error
+    global _asr_reload_worker_running, _asr_reload_pending
+    while True:
+        with _asr_reload_lock:
+            job = _asr_reload_pending
+            if job is None:
+                _asr_reload_worker_running = False
+                return
+            _asr_reload_pending = None
+        my_gen, target_model, requested_dev = job
+        try:
+            cfg = resolve_asr_config(device_override=requested_dev)
+            cfg["model_name"] = target_model
+            print(f"Hot-swapping Whisper model to {target_model} (device={cfg['device']})...", flush=True)
+            loaded, dev, loaded_name = load_whisper_model(cfg)
+            with _asr_reload_lock:
+                if my_gen != _asr_reload_gen:
+                    print(f"Ignoring superseded Whisper hot-swap gen={my_gen} ({loaded_name})", flush=True)
+                    continue
+                with asr_lock:
+                    model = loaded
+                    active_asr_device = dev
+                    active_asr_model = loaded_name
+                    active_asr_status = "ready"
+                    active_asr_error = ""
+                HOST_CONFIG_STORE.update(
+                    asr_model=loaded_name,
+                    asr_device=requested_dev if requested_dev is not None else None,
+                    verify_runtime=False,
+                )
+            print(f"Hot-swap complete: {loaded_name} on {dev}", flush=True)
+        except Exception as exc:
+            logging.exception("Failed to hot-swap Whisper model to %s", target_model)
+            with _asr_reload_lock:
+                if my_gen != _asr_reload_gen:
+                    continue
+                active_asr_status = "error"
+                active_asr_error = (
+                    f"Could not load '{target_model}' on {requested_dev or active_asr_device}: {exc}"
+                )
+
+
+def schedule_asr_reload(new_model_name: str, new_device: str | None = None) -> None:
+    """Hot-swap the Whisper model/device on a serialized, coalescing worker with generation safety."""
+    global active_asr_status, active_asr_error, _asr_reload_gen
+    global _asr_reload_worker_running, _asr_reload_pending
+    target_model = new_model_name or active_asr_model
+    with _asr_reload_lock:
+        in_flight = _asr_reload_worker_running or active_asr_status.startswith("loading:")
+        if (
+            not in_flight
+            and target_model == active_asr_model
+            and (new_device is None or new_device == active_asr_device)
+        ):
+            return
+        _asr_reload_gen += 1
+        my_gen = _asr_reload_gen
+        if target_model == active_asr_model and (new_device is None or new_device == active_asr_device):
+            _asr_reload_pending = None
+            active_asr_status = "ready"
+            active_asr_error = ""
+            HOST_CONFIG_STORE.update(
+                asr_model=active_asr_model,
+                asr_device=new_device if new_device is not None else None,
+                verify_runtime=False,
+            )
+            return
+        active_asr_status = f"loading:{target_model}"
+        active_asr_error = ""
+        _asr_reload_pending = (my_gen, target_model, new_device)
+        if not _asr_reload_worker_running:
+            _asr_reload_worker_running = True
+            threading.Thread(target=_asr_reload_loop, name="TVAsrHotSwap", daemon=True).start()
+
+
 if __name__ == "__main__":
     for path in (Path(sys.prefix) / "Lib/site-packages/nvidia").glob("*/bin"):
         os.environ["PATH"] = str(path) + os.pathsep + os.environ["PATH"]
-    startup_deadline = threading.Timer(90, expire_stuck_asr)
+    cfg = resolve_asr_config()
+    Path(cfg["download_root"]).mkdir(parents=True, exist_ok=True)
+    startup_timeout = 300 if not cfg["local_files_only"] else 90
+    startup_deadline = threading.Timer(startup_timeout, expire_stuck_asr)
     startup_deadline.daemon = True
     startup_deadline.start()
-    model = WhisperModel(
-        "large-v3-turbo",
-        device="cuda",
-        compute_type="float16",
-        download_root="models",
-        local_files_only=True,
+    print(
+        f"Loading Whisper model={cfg['model_name']} device={cfg['device']} compute={cfg['compute_type']}",
+        flush=True,
     )
+    model, active_asr_device, active_asr_model = load_whisper_model(cfg)
     transcribe(bytes(32000))
     startup_deadline.cancel()
-    print("Ready", flush=True)
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), SpeechHandler)
+    bind_host = os.environ.get("TVVOICE_ASR_HOST", "127.0.0.1")
+    bind_port = int(os.environ.get("TVVOICE_ASR_PORT", "8765"))
+    print(
+        f"Ready on {bind_host}:{bind_port} (device={active_asr_device} model={active_asr_model})",
+        flush=True,
+    )
+    server = ThreadingHTTPServer((bind_host, bind_port), SpeechHandler)
     server.daemon_threads = True
     server.serve_forever()

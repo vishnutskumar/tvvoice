@@ -64,6 +64,7 @@ internal class ContinuousHandoffBuffer(private val timeline: AudioTimeline) {
     private var mode: Mode = Mode.WAKE
     private var nextSessionId: Long = 0L
     private var activeSessionId: Long = 0L
+    private var handoffGen: Long = 0L
     private var wakeEndSample: Long = -1L
     private var pendingDeadlineMs: Long = 0L
     private var commandDeadlineMs: Long = 0L
@@ -86,6 +87,7 @@ internal class ContinuousHandoffBuffer(private val timeline: AudioTimeline) {
             if (mode != Mode.WAKE) return 0
             if (nowMs < nextWakeAllowedMs) return -2
             mode = Mode.PENDING_HANDOFF
+            handoffGen++
             wakeEndSample = wakeEndSampleIndex
             pendingDeadlineMs = nowMs + handoffTimeoutMs
             nextWakeAllowedMs = nowMs + cooldownMs
@@ -169,6 +171,23 @@ internal class ContinuousHandoffBuffer(private val timeline: AudioTimeline) {
         }
     }
 
+    fun currentHandoffGeneration(): Long = synchronized(lock) { handoffGen }
+
+    /** Resets to WAKE only if [expectedGen] is still the active handoff generation (prevents stale cancel races). */
+    fun resetToWakeIfGeneration(expectedGen: Long) {
+        synchronized(lock) {
+            if (handoffGen == expectedGen) {
+                mode = Mode.WAKE
+                activeSessionId = 0L
+                activeQueue = null
+                activeSession = null
+                wakeEndSample = -1L
+                pendingDeadlineMs = 0L
+                commandDeadlineMs = 0L
+            }
+        }
+    }
+
     /** Aborts any pending or active handoff (e.g., screen off, BT remote preempt, AudioRecord error). */
     fun resetToWake() {
         synchronized(lock) {
@@ -198,6 +217,6 @@ internal class ContinuousHandoffBuffer(private val timeline: AudioTimeline) {
     companion object {
         private const val LIVE_QUEUE_CAPACITY: Int = 80 // ~8 s buffer at 100 ms frames
         private const val MAX_PREFIX_BYTES: Int = 96000 // 3.0 s @ 16 kHz mono PCM16
-        const val PRE_ROLL_SAMPLES: Long = 5600L // 350 ms pre-roll overlap for uninterrupted commands
+        const val PRE_ROLL_SAMPLES: Long = 0L // Start cleanly at wakeEndSample to avoid wake-phrase bleed
     }
 }

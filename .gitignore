@@ -39,6 +39,9 @@ android/local.properties
 server/remote_pairings/
 server/lan/certs/
 server/lan/token*
+server/.tvvoice_data/
+server/host_config.json
+/data/
 .env
 .env.*
 
@@ -61,7 +64,9 @@ server/lan/token*
 *.tar
 *.tar.gz
 *.tar.bz2
-android/assets/
+android/assets/*
+!android/assets/fonts/
+!android/assets/fonts/*.ttf
 mww_train/real_audio/
 mww_train/data/
 mww_train/features/
@@ -84,6 +89,7 @@ env/
 .mypy_cache/
 *.log
 *.jsonl
+*.jsonl.*
 .tmp_screen_*.jpg
 
 # OS / Editor

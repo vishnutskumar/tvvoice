@@ -152,8 +152,17 @@ class WakeService : Service() {
                             val ageMs = maxOf(0L, SystemClock.elapsedRealtime() - msg.enqueuedAtMs)
                             metrics.recordQueueAgeMs(ageMs)
 
-                            val match = detector.feed(msg.firstSample, msg.pcm, 0, msg.pcm.size, metrics)
-                                ?: continue
+                            val playbackGuard = VoiceSettingsStore(this).load().privacy.playbackGuard
+                            val playbackActive = playbackGuard &&
+                                getSystemService(AudioManager::class.java)?.isMusicActive == true
+                            val match = detector.feed(
+                                msg.firstSample,
+                                msg.pcm,
+                                0,
+                                msg.pcm.size,
+                                metrics,
+                                playbackActive
+                            ) ?: continue
                             handleWakeMatch(msg, match)
                         }
                     }
@@ -186,9 +195,13 @@ class WakeService : Service() {
         if (commit != 1) return
 
         Log.i("TVWake", "Wake committed (zero-gap continuous handoff, ${match.label})")
+        val committedHandoffGen = handoffBuffer.currentHandoffGeneration()
+        val sessionScope = VoiceSessionCoordinator.startSession()
+        sessionScope.onCancel { handoffBuffer.resetToWakeIfGeneration(committedHandoffGen) }
         // Request transient exclusive AudioFocus immediately so cooperative players pause/duck.
         val lease = PlaybackFocusController.acquireForCommand(this)
         setPendingFocusLease(lease)
+        sessionScope.onCancel { lease.close() }
         main.postDelayed(
             {
                 synchronized(focusLock) {
@@ -202,7 +215,7 @@ class WakeService : Service() {
         )
         val expectedGen = msg.attemptGen
         main.post {
-            if (MicCoordinator.isWakeLaunchValid(serviceInstanceId, expectedGen)) {
+            if (!sessionScope.isCancelled() && MicCoordinator.isWakeLaunchValid(serviceInstanceId, expectedGen)) {
                 Assistant.wake(this)
             }
         }

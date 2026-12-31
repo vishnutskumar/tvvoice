@@ -48,7 +48,8 @@ internal class MicroWakeWordDetector(
         pcm16: ByteArray,
         offset: Int,
         length: Int,
-        metrics: PipelineMetrics?
+        metrics: PipelineMetrics?,
+        playbackActive: Boolean
     ): WakeDetector.Match? {
         if (length <= 1 || handle == 0L) return null
         val samples = length / 2

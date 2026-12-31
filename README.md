@@ -1,132 +1,94 @@
 <p align="center">
-  <img src="assets/logo-dark.png" alt="TV Voice" width="160" />
+  <img src="assets/logo-dark.png" alt="TV Voice" width="144" />
 </p>
 
-<h1 align="center">TV Voice</h1>
+# TV Voice
 
-<p align="center">
-  Hands-free, privacy-first Android TV voice control with 100% local wake-word detection,
-  zero-ADB cross-TV navigation, and pluggable LLM orchestrator backends.
-</p>
+Control your Android TV with your voice. Wake detection runs on the TV. Choose a Docker host for local transcription and agent processing, or run the voice pipeline on the TV. Screen sharing is optional.
 
-<p align="center">
-  <a href="https://github.com/vishnutskumar/tvvoice/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/vishnutskumar/tvvoice?sort=semver"></a>
-  <a href="https://github.com/vishnutskumar/tvvoice/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/vishnutskumar/tvvoice/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="#requirements"><img alt="Android TV 11 and later" src="https://img.shields.io/badge/Android_TV-11%2B-16863A"></a>
-  <a href="#requirements"><img alt="Python 3.10 and later" src="https://img.shields.io/badge/Python-3.10%2B-306998"></a>
-  <a href="#requirements"><img alt="CLI backends: Codex, Claude Code, Antigravity, and Oh My Pi" src="https://img.shields.io/badge/CLI_backends-4-6554C0"></a>
-</p>
+TV Voice supports ARM devices with Android API 30 or later, including Android TV, Google TV, and Fire OS models that run Android APKs.
 
----
+## Quick setup with Docker
 
-## Architecture
+Connect your TV and Docker host to the same network. Docker runs on Linux, macOS, Windows, and Raspberry Pi.
 
-- **`android/`** — 100% Kotlin Android TV client built strictly on standard Android SDK/HAL APIs (`AudioRecord`, `AudioEffects`, `AudioFocus`, `AccessibilityService`, `VoiceInteractionService`, `PackageManager`) with multi-ABI native packaging (`armeabi-v7a`, `arm64-v8a`, `x86_64`).
-  - Zero-allocation DSP hot loops (`FloatDecimator`, `AudioFrontend`, `ContinuousHandoffBuffer`) compiled with K2 (`-Xno-param-assertions`, `-Xno-call-assertions`, `-Xno-receiver-assertions`) and release D8/R8 optimization.
-  - 100% local on-device wake detection (`microWakeWord` via LiteRT/XNNPACK with Vosk grammar fallback) + 34 KB local neural VAD (`MicroVad`).
-  - Dynamic app & capability discovery via `PackageManager` (zero hardcoded app names).
-  - Native Android 13+ on-device D-pad actions (`GLOBAL_ACTION_DPAD_*`) with Android TV Remote Protocol v2 fallback for API 30–32 TVs (zero runtime ADB).
-- **`server/`** — Local LAN HTTPS relay, faster-whisper transcription and streaming endpointing, Cinemeta catalog resolution, Android TV Remote v2, and a [pluggable CLI planner](#requirements).
-- **`e2e-kotlin/`** — JVM production-pipeline replay harness compiling and executing the exact production Kotlin DSP, timeline, handoff, wake-policy, and endpointing classes.
-- **`mww_android/`** — Native C++/JNI bridge (`libmww_jni.so`) wrapping `pymicro-features` + LiteRT C API for ARMv7 and ARMv8 TVs.
-- **`mww_train/`** — Multi-accent, far-field simultaneous-playback training pipeline for custom `hey_tv.tflite` wake-word models.
+**1. Start the host.** Download the Compose file in a new directory and start the prebuilt image.
 
----
-
-## Requirements
-
-- An Android TV running Android 11 (API 30) or later. TVs on Android 11–12 need [Remote v2 pairing](#2-pair-the-tv-for-android-1112-d-pad-control) for D-pad control.
-- A LAN host reachable from the TV. The included speech backend needs Python 3.10+, an NVIDIA GPU with CUDA support for faster-whisper, and a locally cached `large-v3-turbo` model. A CUDA-capable laptop can run the backend and CLI together. A Raspberry Pi or other CPU-only host can run a compatible CLI, but the included speech backend still runs on a CUDA host.
-- One installed, authenticated CLI that can run in headless mode under the account used by the speech backend. Install and sign in to the CLI from that account, or configure the credentials its headless mode requires.
-
-  | CLI | Executable | `TVVOICE_ORCHESTRATOR` | Authenticate before starting the backend |
-  | --- | --- | --- | --- |
-  | OpenAI Codex | `codex` | `codex` (default) | Run `codex` and complete sign-in. [Codex setup](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan) |
-  | Claude Code | `claude` | `claude-code` | Set `ANTHROPIC_API_KEY` in the backend environment when using the Anthropic API. The adapter uses `--bare`, which requires API or cloud-provider credentials. [Claude Code headless setup](https://code.claude.com/docs/en/headless#run-in-bare-mode) |
-  | Antigravity | `agy` | `antigravity` | Run `agy login` on the CLI host. [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/#command-line-subcommands) |
-  | Oh My Pi | `omp` | `omp` | Open `omp` and run `/login` for your model provider, or set that provider's API key. [Oh My Pi provider setup](https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md) |
-
-- If you build the TV APK, install a JDK, Kotlin compiler, Android SDK Build Tools, and the Android 35 SDK.
-
-## Releases
-
-[GitHub Releases](https://github.com/vishnutskumar/tvvoice/releases) provides source archives. Tags use the `vMAJOR.MINOR.PATCH` version from [`pyproject.toml`](pyproject.toml). To install TV Voice, [build the APK](#3-configure-and-build-the-android-tv-app) with your relay settings and signing key.
-
-## Quick Start
-
-### 1. Connect the CLI and start the backend
-
-TV Voice launches the selected CLI as a subprocess for each planning request. Configure the following in the same shell or service environment that starts `indic_tv.py`.
-
-```bash
-export TVVOICE_ORCHESTRATOR=codex
-# export TVVOICE_CLI_BIN=/absolute/path/to/codex
-# export TVVOICE_MODEL=your-model-id
-# export TVVOICE_REASONING_EFFORT=medium
+```sh
+mkdir tvvoice && cd tvvoice
+curl -fsSLO https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/docker-compose.yml
+docker compose pull
+docker compose up -d
 ```
 
-Choose the value from the Requirements table. Confirm the corresponding executable is on that account's `PATH` (for example, `command -v codex`), or set `TVVOICE_CLI_BIN` to its executable path. Start with the adapter's default model and set `TVVOICE_MODEL` if your account uses a different model ID. Restart the backend after changing these settings.
+**2. Install from Docker.** Enable network ADB on the TV and find its LAN address in Network settings. Replace `<TV_LAN_IP>` with that address.
 
-On Windows, if the CLI is installed inside WSL, authenticate inside that distribution and set `TVVOICE_USE_WSL=1` and `TVVOICE_WSL_DISTRO=Ubuntu` (or your distribution name). If you use `TVVOICE_CLI_BIN` with WSL, specify the path inside WSL.
-
-For a CLI on a separate laptop or Raspberry Pi, `TVVOICE_CLI_BIN` can point to a custom executable on the CUDA host that forwards the selected CLI's arguments, stdin, stdout, and exit status. The wrapper also needs to make any schema or screenshot file arguments available at readable paths on the remote host. The repository ships adapters for the four CLIs above and supports direct execution and WSL out of the box. Other CLIs need an adapter registered in [`server/orchestrators.py`](server/orchestrators.py).
-
-From `server/`, install the backend dependencies and populate the local Whisper cache once.
-
-```bash
-python -m pip install faster-whisper numpy androidtvremote2
-python -c 'from faster_whisper.utils import download_model; download_model("large-v3-turbo", cache_dir="models")'
-python indic_tv.py
+```sh
+docker compose run --rm tvvoice install-apk <TV_LAN_IP>
 ```
 
-Wait for `Ready`. In a second terminal, also from `server/`, place the relay certificate and private key at `lan/server.crt` and `lan/server.key`, and write a bearer token to `lan/token`. The certificate must match the hostname or IP the TV will use. Start the relay with `python lan/relay.py`. The TV connects to the relay over HTTPS on port 8766 by default.
+**3. Approve on the TV.** Choose **Allow** when Android asks about debugging. Docker keeps a compatible APK if it is already installed. Otherwise it selects, verifies, and installs the right APK. It then discovers the host and pairs TV Voice in **Local LAN Host** mode. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button. Choose **No** to review these settings later in **Bringup & Status**.
 
-### 2. Pair the TV for Android 11–12 D-pad control
+**4. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent. Use **Sign In / Account** if that agent requires an account. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing. Run `docker compose run --rm tvvoice pair <TV_LAN_IP>` and enter the code displayed on the TV.
 
-From `server/`, run the pairing utility and enter the code shown on the TV.
+<img src="assets/setup-host-docker.gif" alt="Docker setup from host startup through TV installation, ADB approval, automatic pairing, and permission and default assistant consent" width="820" />
 
-```bash
-python pair_remote.py YOUR_TV_LAN_IP living_room_tv
+<details>
+<summary>Find Developer options on your TV</summary>
+
+- **Android TV or Google TV.** Under **Settings → System → About** or **Device Preferences → About**, press OK seven times on **Android TV OS build** or **Build**. Return to **Developer options** and enable network ADB if available. [Android Developer options](https://developer.android.com/studio/debug/dev-options)
+- **Fire OS.** Under **Settings → My Fire TV → About**, press Select seven times on the device name if **Developer Options** is hidden. Go back and enable **ADB Debugging**. [Amazon Fire TV guide](https://developer.amazon.com/docs/fire-tv/connecting-adb-to-device)
+
+</details>
+
+<details>
+<summary>Other install paths and manual host pairing</summary>
+
+Download the universal APK from [GitHub Releases](https://github.com/vishnutskumar/tvvoice/releases). Replace `./tvvoice.apk` in the examples with the downloaded filename.
+
+| Your TV supports | What to do |
+| --- | --- |
+| Wireless debugging with a pairing code | Install [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools). Run `adb pair <TV_IP>:<PAIRING_PORT>` with the popup’s pairing port. Then run `adb connect <TV_IP>:<CONNECTION_PORT>` with the port from the main Wireless debugging screen, followed by `adb -s <TV_IP>:<CONNECTION_PORT> install -r ./tvvoice.apk`. [Android wireless ADB guide](https://developer.android.com/tools/adb#wireless-android) |
+| USB debugging | Install Platform-Tools and the TV manufacturer’s driver if Windows requires it. Enable **USB debugging**, connect a data cable to the TV’s debugging port, and approve the prompt. Once `adb devices` lists the TV as `device`, run `adb -d install -r ./tvvoice.apk`. [Android USB ADB guide](https://developer.android.com/tools/adb#Enabling) |
+| Local APK installation | Copy the APK to the TV or to a USB flash drive. Open it in the TV’s file manager. Allow that file manager to install unknown apps if prompted. |
+
+For a manual install, set **Host Server URL** under **AI & Host → Local LAN Host** to your Docker host’s HTTPS address, usually port 8766. Run `docker compose run --rm tvvoice pair-code`, then enter the code under **Pair With Host** and select **Test Host Connection**. Grant microphone and accessibility access in **Bringup & Status**. If Docker can reach the TV but cannot discover the host, rerun the installer with `--host-url` followed by the host’s HTTPS URL.
+
+TVs that provide neither local APK installation nor a supported ADB connection need a different device to run TV Voice.
+
+</details>
+
+<details>
+<summary>Build the host from source or use an NVIDIA GPU</summary>
+
+```sh
+git clone https://github.com/vishnutskumar/tvvoice.git
+cd tvvoice
+docker compose up -d --build
 ```
 
-### 3. Configure and build the Android TV app
+For NVIDIA acceleration, place `docker-compose.gpu.yml` beside `docker-compose.yml` and run `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d`.
 
-From the repository root, copy the local config templates.
+</details>
 
-```bash
-cp android/res/raw/endpoint.example.txt android/res/raw/endpoint.txt
-cp android/res/raw/token.example.txt android/res/raw/token.txt
-```
+## Standalone on the TV
 
-Set the URL in `android/res/raw/endpoint.txt` to `https://YOUR_LAN_HOST:8766`, replace the example token in `android/res/raw/token.txt` with the value from `server/lan/token`, and copy the relay's signing CA certificate to `android/res/raw/tvca.crt`. For a self-signed relay, copy its certificate there.
+Install the APK using one of the manual install paths. In **AI & Host**, choose **Standalone On-TV** and select a speech recognizer and language-model provider. Local Vosk works offline for transcription. Other providers can use your own credentials.
 
-With the Android build dependencies staged, compile and sign the APK.
+<img src="assets/setup-standalone-tv.gif" alt="Choosing transcription and agent providers in Standalone On-TV mode" width="680" />
 
-```bash
-cd android
-ANDROID_BUILD_TOOLS=/path/to/android/build-tools \
-ANDROID_SDK_JAR=/path/to/android-35/android.jar \
-./build.sh
-```
+## TV settings
 
-### 4. Tests & Pre-commit (`prek`)
+Use **Bringup & Status** to check permissions and setup, **AI & Host** to switch pipelines, and **Privacy & Wake** to manage wake detection and screen sharing. Setting TV Voice as the default digital assistant is optional for the remote Voice button.
 
-```bash
-# Install and run all linters & no-PII guards
-prek install
+<img src="assets/setup-tv-settings.gif" alt="TV Voice settings walkthrough with permissions, connection status, agent configuration, and privacy controls" width="680" />
+
+## Development
+
+The Kotlin app handles wake detection and TV controls in [android/](android/). The Python [server/](server/) hosts Whisper transcription, agent orchestration, and Android TV Remote v2. See [CONTRIBUTING.md](CONTRIBUTING.md) for build and CI details.
+
+```sh
 prek run --all-files
-
-# Run Python backend, Remote v2, and multi-orchestrator tests
-cd server && uv run --with numpy python3 -m unittest discover -s tests -v
-
-# Run Kotlin production-pipeline replay tests
-mkdir -p /tmp/tvvoice_kt_e2e && kotlinc -jvm-target 1.8 -no-reflect \
-  -Xno-param-assertions -Xno-call-assertions -Xno-receiver-assertions \
-  -d /tmp/tvvoice_kt_e2e \
-  android/AudioFrontend.kt android/AudioTimeline.kt android/FloatDecimator.kt \
-  android/ContinuousHandoffBuffer.kt android/WakeDecisionPolicy.kt \
-  android/SmartEndpointDetector.kt android/MicroWakeNative.kt \
-  e2e-kotlin/WavReader.kt e2e-kotlin/ProductionPipelineReplayTest.kt
-java -cp "/tmp/tvvoice_kt_e2e:$(dirname $(dirname $(realpath $(which kotlinc))))/lib/kotlin-stdlib.jar" \
-  local.tvvoice.ProductionPipelineReplayTest
+uv run --with numpy python -m unittest discover -s server/tests -v
+uv run --with numpy python benchmarks/tv_harness_benchmark.py
 ```

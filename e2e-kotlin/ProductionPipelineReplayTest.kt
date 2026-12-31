@@ -192,6 +192,18 @@ object ProductionPipelineReplayTest {
             )
             val bad = policy.evaluateFinal(weakBoth, 0L, hadStablePartial = false)
             check(!bad.accepted, "Should reject weak pair")
+
+            // During active TV media playback, soft/ambiguous TV dialogue must NOT pause playback
+            val rejectedDuringPlayback =
+                policy.evaluateFinal(realSoftHey, 0L, hadStablePartial = false, playbackActive = true)
+            check(!rejectedDuringPlayback.accepted, "Playback-active mode must reject soft/ambiguous hey-tv")
+            val strongDirect = listOf(
+                WakeDecisionPolicy.WordToken("hey", 0.0, 0.45, 0.78),
+                WakeDecisionPolicy.WordToken("tv", 0.50, 0.90, 0.96)
+            )
+            val okDuringPlayback =
+                policy.evaluateFinal(strongDirect, 0L, hadStablePartial = false, playbackActive = true)
+            check(okDuringPlayback.accepted, "Playback-active mode should still accept clear direct Hey TV")
         }
 
         runTest("wake_policy_uses_acoustic_sample_gap_for_split_hey_tv_across_cumulative_timestamps") {
@@ -321,10 +333,14 @@ object ProductionPipelineReplayTest {
                 sampleCursor += 1600L
             }
             val sess = buf.attach(2250L, 14000L) ?: throw AssertionError("Attach must succeed during PENDING_HANDOFF")
-            check(sess.prefixPcm.size == 20800, "Expected 20800B prefix (350 ms pre-roll), got ${sess.prefixPcm.size}")
+            // Prefix covers [14400, 19200) = 4800 samples = 9600 bytes (zero gap, zero wake-phrase bleed)
+            check(
+                sess.prefixPcm.size == 9600,
+                "Expected 9600B prefix starting at wakeEndSample, got ${sess.prefixPcm.size}"
+            )
             check(sess.nextExpectedSample == 19200L, "Expected nextSample=19200, got ${sess.nextExpectedSample}")
             val lastPrefixSample =
-                ((sess.prefixPcm[20798].toInt() and 0xFF) or (sess.prefixPcm[20799].toInt() shl 8)).toShort()
+                ((sess.prefixPcm[9598].toInt() and 0xFF) or (sess.prefixPcm[9599].toInt() shl 8)).toShort()
             check(lastPrefixSample == (19199 and 0x7FFF).toShort(), "Prefix end sample mismatch: $lastPrefixSample")
 
             val liveFrame = ByteArray(3200)
