@@ -1,27 +1,22 @@
-# `server/` — TV Voice Backend, Remote v2 & Multi-Orchestrator Planner
+# `server/` — LAN Host Backend, Multi-CLI Orchestrator & Hardware-Accelerated ASR
 
-## Scope & Architecture
+## What & Why
 
-- **`orchestrators.py`**: SOLID Strategy + Factory supporting 4 LLM CLI orchestrators with verified CLI invocations, schema enforcement, optional screenshot attachment, and WSL wrapper support:
-  - `codex` (default model: `gpt-6-luna`, effort: `medium`)
-  - `claude-code` (`claude -p --bare --output-format json`)
-  - `antigravity` (`agy --print --output-format json --mode plan`)
-  - `omp` (`omp --print --no-session --no-tools --mode=json`)
-- **`planner.py`**: High-level action planner delegating to `orchestrators.py`, validating dynamic `CapabilityRegistry` actions, screen coordinates, and D-pad selection keys.
-- **`capabilities.py` & `catalog.py`**: Dynamic app capability registry and Cinemeta IMDb resolver (zero hardcoded app lists).
-- **`dpad.py` & `remote_v2.py` & `pair_remote.py`**: Canonical zero-ADB D-pad navigation over official Android TV Remote Protocol v2 with TLS SHA-256 certificate fingerprint pinning and non-replaying `Delivery.UNKNOWN` safety.
-- **`indic_tv.py`, `lan/relay.py`, `startup.py`**: Local HTTPS LAN relay, faster-whisper transcription + `/partial` endpoint state estimation, and service supervisor.
+- **`orchestrators.py` & `host_auth.py`**: Pluggable CLI agent harness supporting 10 subscription/BYOK CLI orchestrators (`codex`, `claude-code`, `antigravity`, `gemini`, `copilot`, `grok`, `cursor`, `opencode`, `omp`, `acp`), live TV-editable `HostConfigStore`, device-code auth, and vendor-neutral hardware accelerator detection (`cuda`, `rocm`, `apple-ane`, `intel-npu`, `hailo-npu`, `rockchip-npu`, `coral-tpu`, `drm-gpu`, `external`).
+- **`indic_tv.py`, `dialogue.py`, `planner.py`, `schema.json`**: Local Whisper STT (faster-whisper CUDA/CPU + optional `TVVOICE_ASR_ENDPOINT` for Apple Silicon Metal/ANE, ROCm, OpenVINO, Hailo/RKNN servers), `/voice` + `/voice/step` unified multi-step Observe → Act → Verify loop (`wait_ms`, `done`), and `/partial` live endpoint preview.
+- **`capabilities.py` & `catalog.py`**: Dynamic TV app capability registry and Cinemeta IMDb resolver (zero hardcoded app lists).
+- **`dpad.py`, `remote_v2.py`, `pair_remote.py`**: Zero-ADB D-pad navigation over official Android TV Remote Protocol v2 with TLS SHA-256 pinning and non-replaying `Delivery.UNKNOWN` safety.
+- **`docker_entrypoint.py`**: Container supervisor, first-run TLS/token/pairing bootstrap, and `install-apk` TV enrollment (with Android 10+ Role Manager and Android <10 / Fire OS fallback).
 
-## Invariants
+## Special Commands & Gotchas
 
-- Maintain Python 3.9+ compatibility (`from __future__ import annotations`).
-- Never introduce ADB fallbacks in `dpad.py` or `remote_v2.py`.
-- Never retry `enter`/`DPAD_CENTER` after `Delivery.UNKNOWN` mid-sequence connection drops.
-- Never commit pairings (`remote_pairings/`), TLS keys/certs (`lan/certs/`), or real tokens.
+- **Run all tests**: `cd server && uv run --with numpy --with pytest pytest -q tests/`
+- **Lint & format**: `ruff check server/ && ruff format --check server/`
+- **Invariants**: Keep Python 3.9+ compatibility (`from __future__ import annotations`). Never introduce ADB fallbacks in `dpad.py`/`remote_v2.py`. Never retry `enter`/`DPAD_CENTER` after `Delivery.UNKNOWN`. Never commit `remote_pairings/`, `lan/certs/`, `host_config.json`, or real tokens.
 
-## Test & Lint
+<!-- BEGIN AUTO-INDEX -->
+## Auto-Indexed Layout
 
-```bash
-ruff check server/ && ruff format --check server/
-cd server && uv run --with numpy python3 -m unittest discover -s tests -v
-```
+- **Subdirectories:** [`lan/`](lan/AGENTS.md), [`tests/`](tests/AGENTS.md)
+- **Files:** `audio_dsp.py`, `capabilities.py`, `catalog.py`, `dialogue.py`, `docker_entrypoint.py`, `dpad.py`, `host_auth.py`, `indic_tv.py`, `orchestrators.py`, `pair_remote.py`, `planner.py`, `remote_v2.py`, `router.py`, `schema.json`
+<!-- END AUTO-INDEX -->

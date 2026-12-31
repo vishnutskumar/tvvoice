@@ -41,7 +41,11 @@ internal data class PrivacyPolicy(
     val shareVideoFrames: Boolean = false
 )
 
-internal data class VoiceSettings(val backend: VoiceBackendConfig, val privacy: PrivacyPolicy)
+internal data class VoiceSettings(
+    val backend: VoiceBackendConfig,
+    val privacy: PrivacyPolicy,
+    val maxAgentSteps: Int = VoiceSettingsStore.DEFAULT_AGENT_STEPS
+)
 
 /**
  * Single Source of Truth for TVVoice runtime configuration & privacy controls.
@@ -72,15 +76,17 @@ internal class VoiceSettingsStore(context: Context) {
             shareScreenshots = prefs.getBoolean(KEY_SHARE_SCREENSHOTS, false),
             shareVideoFrames = prefs.getBoolean(KEY_SHARE_VIDEO, false)
         )
-        return VoiceSettings(backend = backend, privacy = privacy)
+        return VoiceSettings(backend = backend, privacy = privacy, maxAgentSteps = loadMaxAgentSteps())
     }
+
+    fun loadMaxAgentSteps(): Int = prefs.getInt(KEY_MAX_AGENT_STEPS, DEFAULT_AGENT_STEPS).coerceIn(1, 8)
 
     fun loadStandaloneConfig(): VoiceBackendConfig.Standalone {
         val asrId = prefs.getString(KEY_ASR_PROVIDER, AsrProviderCatalog.VOSK_LOCAL) ?: AsrProviderCatalog.VOSK_LOCAL
         val asrSpec = AsrProviderCatalog.byId(asrId)
         val llmId = prefs.getString(KEY_LLM_PROVIDER, LlmProviderCatalog.DEFAULT_ID) ?: LlmProviderCatalog.DEFAULT_ID
         val llmSpec = LlmProviderCatalog.byId(llmId)
-        val maxSteps = prefs.getInt(KEY_MAX_AGENT_STEPS, DEFAULT_AGENT_STEPS).coerceIn(1, 8)
+        val maxSteps = loadMaxAgentSteps()
         val asrEndpoint = prefs.getString(KEY_ASR_ENDPOINT, asrSpec.defaultEndpoint).orEmpty()
         val llmEndpoint = prefs.getString(KEY_LLM_ENDPOINT, llmSpec.defaultBaseUrl).orEmpty()
         return VoiceBackendConfig.Standalone(

@@ -104,8 +104,100 @@ def build_asr_hotwords(registry: CapabilityRegistry | None, max_apps: int = 40) 
     return ", ".join(labels) if labels else None
 
 
+def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    """Wrap 16-bit mono PCM bytes in a minimal WAV header for OpenAI-compatible STT endpoints."""
+    import struct
+
+    data_len = len(pcm_bytes)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_len,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        sample_rate,
+        sample_rate * 2,
+        2,
+        16,
+        b"data",
+        data_len,
+    )
+    return header + pcm_bytes
+
+
+def _transcribe_external_accelerator(pcm_bytes: bytes, hotwords: str | None = None) -> str | None:
+    """Delegate transcription to an optional host-side GPU/NPU OpenAI-compatible STT endpoint
+    (e.g. mlx-whisper on Apple Silicon ANE/Metal, whisper.cpp on ROCm/Vulkan/CoreML/OpenVINO,
+    Hailo/RKNN NPU server, or speaches). Returns None on failure so caller falls back locally."""
+    endpoint = os.environ.get("TVVOICE_ASR_ENDPOINT", "").strip()
+    if not endpoint:
+        return None
+    import urllib.request
+
+    boundary = "----TVVoiceAsrBoundary9f3a"
+    model_name = active_asr_model or os.environ.get("TVVOICE_ASR_MODEL", "").strip() or "whisper-1"
+    lang = _whisper_language()
+    wav = _pcm_to_wav_bytes(pcm_bytes)
+    parts: list[bytes] = []
+
+    def _add_field(name: str, value: str) -> None:
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        )
+
+    _add_field("model", model_name)
+    if lang:
+        _add_field("language", lang)
+    if hotwords:
+        _add_field("prompt", hotwords)
+    parts.append(
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n".encode()
+        + wav
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    api_key = os.environ.get("TVVOICE_ASR_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
+                return parsed["text"].strip()
+        except ValueError:
+            pass
+        return raw
+    except Exception as exc:
+        logging.warning(
+            "External accelerator ASR endpoint (%s) failed (%s); falling back locally", endpoint, exc
+        )
+        return None
+
+
 def transcribe(pcm_bytes: bytes, hotwords: str | None = None) -> str:
-    """Run normalized Whisper inference serialized on GPU with an inference-only deadlock watchdog."""
+    """Run normalized Whisper inference via host accelerator (or local WhisperModel fallback)."""
+    if (
+        active_asr_device != "cpu"
+        and os.environ.get("TVVOICE_ASR_ENDPOINT", "").strip()
+        and len(pcm_bytes) >= MIN_PCM_BYTES
+    ):
+        ext = _transcribe_external_accelerator(pcm_bytes, hotwords=hotwords)
+        if ext is not None:
+            return ext
+
     assert model is not None
     audio, pre_norm_active_rms = normalize_utterance(pcm_bytes)
     if audio.size == 0:
@@ -177,11 +269,21 @@ def transcribe_partial(pcm_bytes: bytes) -> str:
         asr_lock.release()
 
 
+def _clamp_steps(raw: Any, default: int = 1) -> int:
+    try:
+        if isinstance(raw, bool):
+            return default
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(8, val))
+
+
 def parse_request_envelope(
     content_type: str,
     body: bytes,
     headers: Any,
-) -> tuple[bytes, CapabilityRegistry, str, ScreenContext | None]:
+) -> tuple[bytes, CapabilityRegistry, str, ScreenContext | None, int]:
     """Parse either JSON envelope or legacy raw PCM16 body."""
     ct = (content_type or "").split(";", 1)[0].strip().lower()
     if ct == "application/json":
@@ -204,7 +306,8 @@ def parse_request_envelope(
         session_raw = payload.get("session") or headers.get("X-Session", "")
         session = str(session_raw)[:48] if isinstance(session_raw, str) else ""
         screen = ScreenContext.from_payload(payload.get("screen"))
-        return pcm, registry, session, screen
+        max_steps = _clamp_steps(payload.get("max_steps"), default=1)
+        return pcm, registry, session, screen, max_steps
 
     if len(body) < MIN_PCM_BYTES or len(body) > MAX_PCM_BYTES or len(body) % 2:
         raise ValueError("Audio size out of bounds")
@@ -214,7 +317,7 @@ def parse_request_envelope(
         raw_apps = []
     registry = CapabilityRegistry.from_payload(raw_apps)
     session = str(headers.get("X-Session", ""))[:48]
-    return body, registry, session, None
+    return body, registry, session, None, 1
 
 
 class SpeechHandler(BaseHTTPRequestHandler):
@@ -340,6 +443,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
             return self._handle_dpad()
         if self.path == "/partial":
             return self._handle_partial()
+        if self.path == "/voice/step":
+            return self._handle_voice_step()
         if self.path != "/voice":
             return self._send_json_error(404, "Not found")
         try:
@@ -362,11 +467,13 @@ class SpeechHandler(BaseHTTPRequestHandler):
             return self._send_json_error(400, "Incomplete request body")
 
         try:
-            pcm, registry, session, screen = parse_request_envelope(content_type, body, self.headers)
+            pcm, registry, session, screen, max_steps = parse_request_envelope(
+                content_type, body, self.headers
+            )
         except ValueError as err:
             return self._send_json_error(400, str(err))
 
-        self._process_request(pcm, registry, session, screen)
+        self._process_request(pcm, registry, session, screen, max_steps=max_steps)
 
     def _handle_auth_start(self) -> None:
         try:
@@ -546,12 +653,121 @@ class SpeechHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(resp)
 
+    def _handle_voice_step(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._send_json_error(400, "Invalid Content-Length")
+        if not (2 <= length <= MAX_JSON_BODY_BYTES):
+            return self._send_json_error(400, "Payload size out of bounds")
+        try:
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+        except (TimeoutError, UnicodeDecodeError, ValueError):
+            return self._send_json_error(400, "Invalid JSON request")
+        if not isinstance(payload, dict):
+            return self._send_json_error(400, "JSON body must be an object")
+
+        transcript = payload.get("transcript", "")
+        if not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 500:
+            return self._send_json_error(400, "Invalid transcript")
+        transcript = transcript.strip()
+
+        max_steps = _clamp_steps(payload.get("max_steps"), default=4)
+        step = _clamp_steps(payload.get("step"), default=2)
+        if step > max_steps:
+            return self._send_json_error(400, "Step exceeds max_steps")
+
+        registry = CapabilityRegistry.from_payload(payload.get("apps", []))
+        session_raw = payload.get("session") or self.headers.get("X-Session", "")
+        session = str(session_raw)[:48] if isinstance(session_raw, str) else ""
+        screen = ScreenContext.from_payload(payload.get("screen"))
+
+        raw_history = payload.get("history", [])
+        clean_history: list[dict[str, Any]] = []
+        if isinstance(raw_history, list):
+            for entry in raw_history[-12:]:
+                if not isinstance(entry, dict):
+                    continue
+                clean_history.append(
+                    {
+                        "step": _clamp_steps(entry.get("step"), default=1),
+                        "action": str(entry.get("action", ""))[:120],
+                        "ok": bool(entry.get("ok", True)),
+                        "error": str(entry.get("error", ""))[:160],
+                    }
+                )
+
+        media_playing = bool(payload.get("media_playing", False))
+        stuck_hint = bool(payload.get("stuck_hint", False))
+
+        action = ""
+        action_data: dict[str, Any] = {}
+        question = ""
+        problem = ""
+        done = True
+        wait_ms = 0
+        summary = ""
+        start = time.perf_counter()
+        try:
+            reply = dialogue_manager.step(
+                transcript,
+                registry,
+                session,
+                screen,
+                step=step,
+                max_steps=max_steps,
+                history=clean_history,
+                media_playing=media_playing,
+                stuck_hint=stuck_hint,
+            )
+            action = reply.action
+            action_data = reply.action_data
+            question = reply.question
+            problem = reply.error
+            done = reply.done
+            wait_ms = reply.wait_ms
+            summary = reply.summary
+        except PlanningError as error:
+            problem = str(error)
+        except CatalogError:
+            problem = "Catalog unavailable"
+        except Exception:
+            logging.exception("Agent step routing failed")
+            problem = "TV service error"
+
+        step_ms = int((time.perf_counter() - start) * 1000)
+        print(
+            f"step={step}/{max_steps} step_ms={step_ms} apps={len(registry)} screen={bool(screen)} done={done}",
+            flush=True,
+        )
+        response = {
+            "text": transcript,
+            "action": action,
+            "action_data": action_data,
+            "error": problem,
+            "question": question,
+            "done": done,
+            "wait_ms": wait_ms,
+            "summary": summary,
+        }
+        log.info(json.dumps(dict(response, time=time.strftime("%Y-%m-%dT%H:%M:%S")), ensure_ascii=False))
+        encoded = json.dumps(response, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-TVVoice-API-Version", str(HOST_API_VERSION))
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
     def _process_request(
         self,
         pcm: bytes,
         registry: CapabilityRegistry,
         session: str,
         screen: ScreenContext | None,
+        *,
+        max_steps: int = 1,
     ) -> None:
         try:
             Path("last_capture.pcm").write_bytes(pcm)
@@ -578,12 +794,18 @@ class SpeechHandler(BaseHTTPRequestHandler):
         action_data: dict[str, Any] = {}
         question = ""
         problem = ""
+        done = True
+        wait_ms = 0
+        summary = ""
         try:
-            reply = dialogue_manager.respond(text, registry, session, screen=screen)
+            reply = dialogue_manager.respond(text, registry, session, screen=screen, max_steps=max_steps)
             action = reply.action
             action_data = reply.action_data
             question = reply.question
             problem = reply.error
+            done = reply.done
+            wait_ms = reply.wait_ms
+            summary = reply.summary
         except PlanningError as error:
             problem = str(error)
         except CatalogError:
@@ -595,7 +817,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         speech_ms = int((decoded - start) * 1000)
         route_ms = int((time.perf_counter() - decoded) * 1000)
         print(
-            f"speech_ms={speech_ms} route_ms={route_ms} apps={len(registry)} screen={bool(screen)}",
+            f"speech_ms={speech_ms} route_ms={route_ms} apps={len(registry)} screen={bool(screen)} max_steps={max_steps} done={done}",
             flush=True,
         )
         response = {
@@ -604,6 +826,9 @@ class SpeechHandler(BaseHTTPRequestHandler):
             "action_data": action_data,
             "error": problem,
             "question": question,
+            "done": done,
+            "wait_ms": wait_ms,
+            "summary": summary,
         }
         log.info(json.dumps(dict(response, time=time.strftime("%Y-%m-%dT%H:%M:%S")), ensure_ascii=False))
         self.wfile.write(json.dumps(response, ensure_ascii=False).encode("utf-8"))
@@ -615,7 +840,7 @@ def resolve_asr_config(device_override: str | None = None) -> dict[str, Any]:
     raw_device = (
         (device_override or saved_dev or os.environ.get("TVVOICE_ASR_DEVICE", "auto")).strip().lower()
     )
-    if raw_device == "auto":
+    if raw_device in ("auto", "gpu"):
         try:
             import ctranslate2
 

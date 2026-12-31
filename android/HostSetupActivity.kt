@@ -1,14 +1,59 @@
 package local.tvvoice
 
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.ShieldCheck
+import com.composables.ui.components.AlertDialog
+import com.composables.ui.components.Button
+import com.composables.ui.components.ButtonSize
+import com.composables.ui.components.ButtonStyle
+import com.composables.ui.components.Icon
+import com.composables.ui.components.IndeterminateProgressIndicator
+import com.composables.ui.components.Text
+import com.composables.ui.theme.ColorScheme
+import com.composables.ui.theme.ComposablesTheme
+import com.composables.ui.theme.LocalColorScheme
+import com.composables.ui.theme.colors
+import com.composables.ui.theme.mutedColor
+import com.composables.ui.theme.onPanelColor
+import com.composeunstyled.theme.Theme
 import java.net.URI
 
-class HostSetupActivity : Activity() {
+class HostSetupActivity : ComponentActivity() {
+    private sealed interface SetupUiState {
+        data object Pairing : SetupUiState
+
+        data class ConfirmPermissions(val requestId: String) : SetupUiState
+
+        data class Failed(val message: String) : SetupUiState
+    }
+
+    private var uiState by mutableStateOf<SetupUiState>(SetupUiState.Pairing)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -24,6 +69,134 @@ class HostSetupActivity : Activity() {
             finish()
             return
         }
+
+        setContent {
+            CompositionLocalProvider(LocalColorScheme provides ColorScheme.Dark) {
+                ComposablesTheme {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xB3090A0D)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when (val state = uiState) {
+                            SetupUiState.Pairing -> {
+                                AlertDialog(
+                                    visible = true,
+                                    onDismissRequest = {}
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = "Pairing with Docker Host",
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Theme[colors][onPanelColor]
+                                        )
+                                        IndeterminateProgressIndicator(
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Text(
+                                            text = "Verifying host certificate and saving encrypted credentials…",
+                                            fontSize = 14.sp,
+                                            color = Theme[colors][mutedColor],
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
+                            }
+
+                            is SetupUiState.ConfirmPermissions -> {
+                                AlertDialog(
+                                    visible = true,
+                                    onDismissRequest = { finishSetup(state.requestId, "paired_skip_permissions") },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Lucide.ShieldCheck,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(28.dp),
+                                            tint = Color(0xFF34D399)
+                                        )
+                                    },
+                                    title = {
+                                        Text(
+                                            text = "Finish TV Voice setup?",
+                                            fontSize = 20.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    },
+                                    text = {
+                                        Text(
+                                            text = "Allow microphone and accessibility access and make TV Voice the " +
+                                                "default assistant for the remote’s Voice button?",
+                                            fontSize = 14.sp,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    },
+                                    positiveButton = {
+                                        Button(
+                                            onClick = { finishSetup(state.requestId, "paired_allow_permissions") },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = ButtonStyle.Primary,
+                                            buttonSize = ButtonSize.Large
+                                        ) {
+                                            Text("Yes, enable permissions")
+                                        }
+                                    },
+                                    negativeButton = {
+                                        Button(
+                                            onClick = { finishSetup(state.requestId, "paired_skip_permissions") },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = ButtonStyle.Secondary,
+                                            buttonSize = ButtonSize.Large
+                                        ) {
+                                            Text("Not now")
+                                        }
+                                    }
+                                )
+                            }
+
+                            is SetupUiState.Failed -> {
+                                AlertDialog(
+                                    visible = true,
+                                    onDismissRequest = { finish() },
+                                    title = {
+                                        Text(
+                                            text = "Pairing Failed",
+                                            fontSize = 20.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    },
+                                    text = {
+                                        Text(
+                                            text = state.message,
+                                            fontSize = 14.sp,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        )
+                                    },
+                                    positiveButton = {
+                                        Button(
+                                            onClick = { finish() },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = ButtonStyle.Primary
+                                        ) {
+                                            Text("OK")
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         pair(request, endpoints, pairingCode, pin)
     }
 
@@ -34,10 +207,6 @@ class HostSetupActivity : Activity() {
     }
 
     private fun pair(request: String, endpoints: List<String>, code: String, pin: String) {
-        val progress = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setMessage("Pairing with host…")
-            .setCancelable(false)
-            .show()
         Thread {
             val store = VoiceSettingsStore(this)
             var error: String? = "No matching TV Voice host responded"
@@ -55,25 +224,11 @@ class HostSetupActivity : Activity() {
 
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                progress.dismiss()
                 if (error == null) {
-                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle("Finish TV Voice setup?")
-                        .setMessage(
-                            "Allow microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button?"
-                        )
-                        .setPositiveButton("Yes") { _, _ -> finishSetup(request, "paired_allow_permissions") }
-                        .setNegativeButton("No") { _, _ -> finishSetup(request, "paired_skip_permissions") }
-                        .setOnCancelListener { finishSetup(request, "paired_skip_permissions") }
-                        .show()
+                    uiState = SetupUiState.ConfirmPermissions(request)
                 } else {
                     Log.i(TAG, "$request failed")
-                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle("Pairing Failed")
-                        .setMessage(error)
-                        .setPositiveButton("OK") { _, _ -> finish() }
-                        .setOnCancelListener { finish() }
-                        .show()
+                    uiState = SetupUiState.Failed(error)
                 }
             }
         }.start()

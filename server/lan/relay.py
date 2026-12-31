@@ -155,7 +155,15 @@ def make_handler(expected_token: str, upstream_host: str = "127.0.0.1", upstream
                 return self._handle_host_pair()
             if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + expected_token):
                 return self._send_json_error(403, "Unauthorized")
-            if self.path not in ("/voice", "/dpad", "/partial", "/config", "/auth/start", "/auth/key"):
+            if self.path not in (
+                "/voice",
+                "/voice/step",
+                "/dpad",
+                "/partial",
+                "/config",
+                "/auth/start",
+                "/auth/key",
+            ):
                 return self._send_json_error(404, "Not found")
             try:
                 size = int(self.headers.get("Content-Length", "0"))

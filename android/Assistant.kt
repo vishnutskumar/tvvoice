@@ -3,7 +3,6 @@ package local.tvvoice
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.util.Log
@@ -16,18 +15,14 @@ class Assistant : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         current = this
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            try {
-                startForegroundService(Intent(this, WakeService::class.java))
-            } catch (_: IllegalStateException) {
-                Log.w("TVWake", "Open TV Voice to start the microphone")
-            }
-        }
+        WakeService.ensureStarted(this)
     }
 
     override fun onShutdown() {
         if (current === this) current = null
-        stopService(Intent(this, WakeService::class.java))
+        if (Shortcut.current() == null) {
+            stopService(Intent(this, WakeService::class.java))
+        }
         super.onShutdown()
     }
 

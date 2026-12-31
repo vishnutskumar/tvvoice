@@ -31,3 +31,9 @@ kotlinc -jvm-target 1.8 -no-reflect \
 java -cp "/tmp/tvvoice_kt_e2e:$(dirname $(dirname $(realpath $(which kotlinc))))/lib/kotlin-stdlib.jar" \
   local.tvvoice.ProductionPipelineReplayTest
 ```
+
+<!-- BEGIN AUTO-INDEX -->
+## Auto-Indexed Layout
+
+- **Files:** `ProductionPipelineReplayTest.kt`, `WavReader.kt`
+<!-- END AUTO-INDEX -->

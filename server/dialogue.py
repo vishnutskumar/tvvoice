@@ -124,6 +124,9 @@ class DialogueReply:
     action_data: dict[str, Any] = field(default_factory=dict)
     question: str = ""
     error: str = ""
+    done: bool = True
+    wait_ms: int = 0
+    summary: str = ""
 
 
 def format_question(options: tuple[CatalogCandidate, ...] | list[dict[str, Any]]) -> str:
@@ -251,15 +254,18 @@ class DialogueManager:
         apps: Any,
         session: str,
         screen: ScreenContext | None = None,
+        *,
+        max_steps: int = 1,
     ) -> DialogueReply:
         registry = apps if isinstance(apps, CapabilityRegistry) else CapabilityRegistry.from_payload(apps)
+        clamped_steps = max(1, min(8, int(max_steps)))
         now = time.monotonic()
         with self._lock:
             self._evict_expired_locked(now)
             state = dict(self._sessions[session]) if session and session in self._sessions else None
 
         try:
-            reply, next_state = self._handle_turn(text, registry, state, screen)
+            reply, next_state = self._handle_turn(text, registry, state, screen, max_steps=clamped_steps)
         except (PlanningError, CatalogError):
             # Never leak stale clarification options across terminal timeouts or catalog outages.
             self.clear_session(session)
@@ -274,18 +280,142 @@ class DialogueManager:
                     self._sessions.pop(session, None)
         return reply
 
+    def step(
+        self,
+        text: str,
+        apps: Any,
+        session: str,
+        screen: ScreenContext | None,
+        *,
+        step: int,
+        max_steps: int,
+        history: list[dict[str, Any]] | None = None,
+        media_playing: bool = False,
+        stuck_hint: bool = False,
+    ) -> DialogueReply:
+        """Execute a follow-up Observe -> Act -> Verify step for a multi-step host CLI agent turn."""
+        cleaned = (text or "").strip()
+        if not cleaned or cleaned.casefold().strip(" .!?") in CANCEL_PHRASES:
+            self.clear_session(session)
+            return DialogueReply(done=True)
+
+        registry = apps if isinstance(apps, CapabilityRegistry) else CapabilityRegistry.from_payload(apps)
+        clamped_max = max(1, min(8, int(max_steps)))
+        clamped_step = max(1, min(clamped_max, int(step)))
+        compact_history = list(history or [])[-12:]
+        step_context: dict[str, Any] = {
+            "step": clamped_step,
+            "max_steps": clamped_max,
+            "media_playing": bool(media_playing),
+            "stuck_hint": bool(stuck_hint),
+            "step_history": compact_history,
+        }
+
+        deadline = time.monotonic() + self._budget_s
+        remaining = max(1.0, deadline - time.monotonic())
+        decision = self._planner.plan(
+            cleaned,
+            registry,
+            history=[{"request": cleaned}],
+            screen=screen,
+            timeout=min(DEFAULT_CODEX_TIMEOUT_S, remaining),
+            step_context=step_context,
+        )
+        remaining_cat = max(0.5, deadline - time.monotonic())
+        outcome = dispatch_decision(
+            decision,
+            registry,
+            self._catalog,
+            screen=screen,
+            catalog_timeout=min(2.5, remaining_cat),
+        )
+        return self._outcome_to_reply(
+            decision,
+            outcome,
+            state=None,
+            history=[{"request": cleaned}],
+            session=session,
+            is_last_step=(clamped_step >= clamped_max),
+        )
+
+    def _outcome_to_reply(
+        self,
+        decision: dict[str, Any],
+        outcome: Any,
+        *,
+        state: dict[str, Any] | None,
+        history: list[dict[str, Any]],
+        session: str,
+        is_last_step: bool,
+    ) -> DialogueReply:
+        if outcome.done:
+            return DialogueReply(done=True, summary=outcome.summary)
+        if outcome.wait_ms > 0:
+            return DialogueReply(done=is_last_step, wait_ms=outcome.wait_ms)
+        if outcome.action is not None:
+            return DialogueReply(
+                action=outcome.action.action,
+                action_data=outcome.action.data,
+                done=is_last_step,
+            )
+
+        tool = decision.get("tool")
+        if tool == "none":
+            return DialogueReply(error=outcome.error or "No supported TV action", done=True)
+
+        if tool == "clarify":
+            options = list(state["options"]) if state else []
+            prompt = outcome.question[:MAX_QUESTION_CHARS] or "Which title did you mean?"
+            if session:
+                with self._lock:
+                    self._sessions[session] = {
+                        "options": options,
+                        "history": (history + [{"question": prompt, "choices": options}])[-8:],
+                        "time": time.monotonic(),
+                    }
+            return DialogueReply(question=prompt, done=True)
+
+        if tool in ("nuvio_movie", "nuvio_series"):
+            options = [cand.to_dict() for cand in outcome.candidates]
+            if state and not options:
+                options = list(state["options"])
+            prompt = format_question(options)
+            if session:
+                with self._lock:
+                    self._sessions[session] = {
+                        "options": options,
+                        "history": (history + [{"question": prompt, "choices": options}])[-8:],
+                        "time": time.monotonic(),
+                    }
+            return DialogueReply(question=prompt, done=True)
+
+        return DialogueReply(error=outcome.error or "App or action unavailable", done=True)
+
     def _handle_turn(
         self,
         text: str,
         registry: CapabilityRegistry,
         state: dict[str, Any] | None,
         screen: ScreenContext | None,
+        *,
+        max_steps: int = 1,
     ) -> tuple[DialogueReply, dict[str, Any] | None]:
         cleaned = (text or "").strip()
         if not cleaned or cleaned.casefold().strip(" .!?") in CANCEL_PHRASES:
-            return DialogueReply(), None
+            return DialogueReply(done=True), None
 
         deadline = time.monotonic() + self._budget_s
+        step_context = (
+            {
+                "step": 1,
+                "max_steps": max_steps,
+                "media_playing": False,
+                "stuck_hint": False,
+                "step_history": [],
+            }
+            if max_steps > 1
+            else None
+        )
 
         if state is not None:
             # 1. Try unambiguous selection against active clarification options.
@@ -296,6 +426,7 @@ class DialogueManager:
                     DialogueReply(
                         action=uri,
                         action_data={"tool": f"nuvio_{picked['kind']}", "value": picked["name"]},
+                        done=True,
                     ),
                     None,
                 )
@@ -308,17 +439,20 @@ class DialogueManager:
                 catalog_timeout=min(2.5, max(0.5, deadline - time.monotonic())),
             )
             if fast_override is not None:
-                return DialogueReply(action=fast_override.action, action_data=fast_override.data), None
+                return DialogueReply(
+                    action=fast_override.action, action_data=fast_override.data, done=True
+                ), None
 
             history = list(state["history"]) + [{"answer": cleaned}]
             remaining = max(1.0, deadline - time.monotonic())
-            decision = self._planner.plan(
-                cleaned,
-                registry,
-                history=history,
-                screen=screen,
-                timeout=min(DEFAULT_CODEX_TIMEOUT_S, remaining),
-            )
+            plan_kwargs: dict[str, Any] = {
+                "history": history,
+                "screen": screen,
+                "timeout": min(DEFAULT_CODEX_TIMEOUT_S, remaining),
+            }
+            if step_context is not None:
+                plan_kwargs["step_context"] = step_context
+            decision = self._planner.plan(cleaned, registry, **plan_kwargs)
         else:
             fast = self._router.route(
                 cleaned,
@@ -327,16 +461,17 @@ class DialogueManager:
                 catalog_timeout=min(2.5, max(0.5, deadline - time.monotonic())),
             )
             if fast is not None:
-                return DialogueReply(action=fast.action, action_data=fast.data), None
+                return DialogueReply(action=fast.action, action_data=fast.data, done=True), None
             history = [{"request": cleaned}]
             remaining = max(1.0, deadline - time.monotonic())
-            decision = self._planner.plan(
-                cleaned,
-                registry,
-                history=history,
-                screen=screen,
-                timeout=min(DEFAULT_CODEX_TIMEOUT_S, remaining),
-            )
+            plan_kwargs = {
+                "history": history,
+                "screen": screen,
+                "timeout": min(DEFAULT_CODEX_TIMEOUT_S, remaining),
+            }
+            if step_context is not None:
+                plan_kwargs["step_context"] = step_context
+            decision = self._planner.plan(cleaned, registry, **plan_kwargs)
 
         remaining_cat = max(0.5, deadline - time.monotonic())
         outcome = dispatch_decision(
@@ -346,13 +481,24 @@ class DialogueManager:
             screen=screen,
             catalog_timeout=min(2.5, remaining_cat),
         )
+        if outcome.done:
+            return DialogueReply(done=True, summary=outcome.summary), None
+        if outcome.wait_ms > 0:
+            return DialogueReply(done=(max_steps <= 1), wait_ms=outcome.wait_ms), None
         if outcome.action is not None:
-            return DialogueReply(action=outcome.action.action, action_data=outcome.action.data), None
+            return (
+                DialogueReply(
+                    action=outcome.action.action,
+                    action_data=outcome.action.data,
+                    done=(max_steps <= 1),
+                ),
+                None,
+            )
 
         tool = decision.get("tool")
         if tool == "none":
             # Terminal refusal: do NOT loop back to "Which title did you mean?".
-            return DialogueReply(error=outcome.error or "No supported TV action"), None
+            return DialogueReply(error=outcome.error or "No supported TV action", done=True), None
 
         if tool == "clarify":
             options = list(state["options"]) if state else []
@@ -361,7 +507,7 @@ class DialogueManager:
                 "options": options,
                 "history": (history + [{"question": prompt, "choices": options}])[-8:],
             }
-            return DialogueReply(question=prompt), next_state
+            return DialogueReply(question=prompt, done=True), next_state
 
         if tool in ("nuvio_movie", "nuvio_series"):
             options = [cand.to_dict() for cand in outcome.candidates]
@@ -372,9 +518,9 @@ class DialogueManager:
                 "options": options,
                 "history": (history + [{"question": prompt, "choices": options}])[-8:],
             }
-            return DialogueReply(question=prompt), next_state
+            return DialogueReply(question=prompt, done=True), next_state
 
-        return DialogueReply(error=outcome.error or "App or action unavailable"), None
+        return DialogueReply(error=outcome.error or "App or action unavailable", done=True), None
 
 
 _default_manager = DialogueManager()

@@ -225,7 +225,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.detect-release-changes.outputs.android_matrix) }}
     env:
-      KOTLIN_VERSION: "2.1.20"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -239,36 +238,38 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Cache Kotlin compiler & Android dependencies
+      - name: Cache Gradle and offline Vosk model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.local/kotlinc
+            ~/.gradle/caches
+            ~/.gradle/wrapper
             ~/.cache/tvvoice-android-deps
-          key: android-kt-deps-v2-${{ env.KOTLIN_VERSION }}-${{ runner.os }}
+          key: gradle-release-v1-${{ runner.os }}-${{ hashFiles('android/build.gradle.kts', 'android/settings.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-release-v1-${{ runner.os }}-
 
-      - name: Prepare Kotlin compiler & Vosk/JNA dependencies
+      - name: Ensure Android SDK 37 platform and Vosk model are ready
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.local/kotlinc/bin/kotlinc" ]; then
-            curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
-              -o /tmp/kotlinc.zip
-            mkdir -p "$HOME/.local"
-            unzip -q /tmp/kotlinc.zip -d "$HOME/.local"
-            rm -f /tmp/kotlinc.zip
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            ANDROID_CLI="$(command -v android || find "$ANDROID_HOME/cmdline-tools" -name android 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$ANDROID_CLI" ]; then
+              set +o pipefail
+              yes | "$ANDROID_CLI" sdk --sdk="$ANDROID_HOME" install "platforms/android-37.0" || true
+              set -o pipefail
+            fi
+            if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+              SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+              set +o pipefail
+              yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+              set -o pipefail
+              "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-37.0"
+            fi
           fi
           mkdir -p "$HOME/.cache/tvvoice-android-deps"
-          if [ ! -f "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" ]; then
-            curl -sSfL "https://repo1.maven.org/maven2/com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.aar" \
-              -o "$HOME/.cache/tvvoice-android-deps/vosk-android.aar"
-            unzip -p "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" classes.jar \
-              > "$HOME/.cache/tvvoice-android-deps/vosk.jar"
-          fi
-          if [ ! -f "$HOME/.cache/tvvoice-android-deps/jna.jar" ]; then
-            curl -sSfL "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar" \
-              -o "$HOME/.cache/tvvoice-android-deps/jna.jar"
-          fi
           if [ ! -f "$HOME/.cache/tvvoice-android-deps/model.zip" ]; then
             curl -sSfL "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip" \
               -o "$HOME/.cache/tvvoice-android-deps/model.zip"
@@ -287,38 +288,18 @@ jobs:
           TAG: ${{ needs.publish-release.outputs.tag_name }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/kotlinc/bin:$PATH"
-          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDK_JAR="$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -n 1)"
-          BUILD_TOOLS="$(dirname "$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -n 1)")"
-
-          cp "$HOME/.cache/tvvoice-android-deps/vosk.jar" vosk.jar
-          cp "$HOME/.cache/tvvoice-android-deps/jna.jar" jna.jar
-          mkdir -p assets lib
+          mkdir -p assets
           cp "$HOME/.cache/tvvoice-android-deps/model.zip" assets/model.zip
-          for abi in $MATRIX_ABIS; do
-            mkdir -p "lib/$abi"
-            unzip -oqj "$HOME/.cache/tvvoice-android-deps/vosk-android.aar" "jni/$abi/*.so" -d "lib/$abi" || true
-          done
           # Stage empty raw config so fresh installs start unpaired (TOFU pinning enrolls on POST /pair)
           : > res/raw/endpoint.txt
           : > res/raw/token.txt
           openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/ci_ca.key -out res/raw/tvca.crt \
             -days 1 -subj "/CN=TVVoice-Release" 2>/dev/null
 
-          # Inject semantic versionName and monotonically increasing versionCode from release tag
+          # Compute semantic versionName and monotonically increasing versionCode from release tag
           VER="${TAG#v}"
           IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
           VER_CODE=$(( ${MAJ:-0} * 10000 + ${MIN:-0} * 100 + ${PAT:-1} ))
-          python3 - "$VER" "$VER_CODE" <<'PY'
-          import pathlib, re, sys
-          ver, code = sys.argv[1], sys.argv[2]
-          p = pathlib.Path("AndroidManifest.xml")
-          txt = p.read_text(encoding="utf-8")
-          txt = re.sub(r'android:versionCode="[^"]*"', f'android:versionCode="{code}"', txt)
-          txt = re.sub(r'android:versionName="[^"]*"', f'android:versionName="{ver}"', txt)
-          p.write_text(txt, encoding="utf-8")
-          PY
 
           if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
             printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > release.keystore
@@ -330,9 +311,9 @@ jobs:
           fi
 
           OUT_APK="tvvoice-${TAG}-${MATRIX_VARIANT}.apk"
-          ANDROID_BUILD_TOOLS="$BUILD_TOOLS" \
-          ANDROID_SDK_JAR="$SDK_JAR" \
-          KOTLIN_STDLIB_JAR="$HOME/.local/kotlinc/lib/kotlin-stdlib.jar" \
+          chmod +x gradlew build.sh
+          APP_VERSION="$VER" \
+          APP_VERSION_CODE="$VER_CODE" \
           TARGET_MIN_SDK="$MATRIX_MIN_SDK" \
           TARGET_ABIS="$MATRIX_ABIS" \
           OUTPUT_APK="$OUT_APK" \

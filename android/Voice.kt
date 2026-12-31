@@ -533,7 +533,7 @@ class Voice : Activity() {
                             }
 
                             override fun dismissOverlay() {
-                                if (pipeline is StandaloneVoicePipeline) {
+                                if (pipeline.supportsMultiStepLoop) {
                                     // Keep activeSessionScope alive so Remote Back cancels multi-step agent loops.
                                     runOnUiThread { hideOverlayOnly() }
                                 } else {

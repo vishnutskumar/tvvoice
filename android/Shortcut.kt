@@ -21,6 +21,7 @@ class Shortcut : AccessibilityService() {
         instance = this
         connectionObservers.toList().forEach { it() }
         Log.i("TVVoice", "Accessibility service connected")
+        WakeService.ensureStarted(this)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {

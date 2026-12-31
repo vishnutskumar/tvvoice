@@ -1,7 +1,9 @@
 # Build outputs & compiled artifacts
+build/
 android/classes/
 android/build/
 android/.gradle/
+.docker-compose.accel.yml
 android/unsigned.apk
 android/voice.apk
 android/classes.dex
@@ -14,6 +16,7 @@ android/resources.zip
 *.aab
 *.aar
 *.jar
+!android/gradle/wrapper/gradle-wrapper.jar
 *.so
 *.o
 *.a

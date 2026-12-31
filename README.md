@@ -2,7 +2,15 @@
   <img src="assets/logo-dark.png" alt="TV Voice" width="144" />
 </p>
 
-# TV Voice
+<h1 align="center">TV Voice</h1>
+
+<p align="center">
+  <a href="https://github.com/vishnutskumar/tvvoice/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/vishnutskumar/tvvoice?sort=semver"></a>
+  <a href="https://github.com/vishnutskumar/tvvoice/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/vishnutskumar/tvvoice/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="#quick-setup-with-docker"><img alt="Android TV & Fire TV 11+" src="https://img.shields.io/badge/Android_TV_%2F_Fire_TV-11%2B-16863A"></a>
+  <a href="#quick-setup-with-docker"><img alt="Docker amd64 and arm64" src="https://img.shields.io/badge/Docker-amd64_%7C_arm64-2496ED"></a>
+  <a href="#ai-agent-and-transcription"><img alt="CLI backends: 10 supported" src="https://img.shields.io/badge/CLI_backends-10-6554C0"></a>
+</p>
 
 Control your Android TV with your voice. Wake detection runs on the TV. Choose a Docker host for local transcription and agent processing, or run the voice pipeline on the TV. Screen sharing is optional.
 
@@ -12,13 +20,16 @@ TV Voice supports ARM devices with Android API 30 or later, including Android TV
 
 Connect your TV and Docker host to the same network. Docker runs on Linux, macOS, Windows, and Raspberry Pi.
 
-**1. Start the host.** Download the Compose file in a new directory and start the prebuilt image.
+**1. Start the host.** Download the launcher and Compose files in a new directory and start the prebuilt image. `./start-host.sh` automatically passes through NVIDIA CUDA GPUs and Linux GPUs/NPUs (`/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) when present, and falls back cleanly to CPU otherwise.
 
 ```sh
 mkdir tvvoice && cd tvvoice
 curl -fsSLO https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/docker-compose.yml
-docker compose pull
-docker compose up -d
+curl -fsSLO https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/docker-compose.gpu.yml
+mkdir -p scripts && curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/start-host.sh -o scripts/start-host.sh
+chmod +x scripts/start-host.sh
+./scripts/start-host.sh pull
+./scripts/start-host.sh up -d
 ```
 
 **2. Install from Docker.** Enable network ADB on the TV and find its LAN address in Network settings. Replace `<TV_LAN_IP>` with that address.
@@ -59,15 +70,15 @@ TVs that provide neither local APK installation nor a supported ADB connection n
 </details>
 
 <details>
-<summary>Build the host from source or use an NVIDIA GPU</summary>
+<summary>Build the host from source or force CPU mode</summary>
 
 ```sh
 git clone https://github.com/vishnutskumar/tvvoice.git
 cd tvvoice
-docker compose up -d --build
+./scripts/start-host.sh up -d --build
 ```
 
-For NVIDIA acceleration, place `docker-compose.gpu.yml` beside `docker-compose.yml` and run `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d`.
+`./scripts/start-host.sh` auto-detects NVIDIA CUDA (`docker-compose.gpu.yml`) and Linux GPU/NPU device nodes (`/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`, `/dev/apex_0`), falling back to CPU when none are present. Set `TVVOICE_FORCE_CPU=1` (or run `docker compose up -d` directly) to stay on CPU.
 
 </details>
 

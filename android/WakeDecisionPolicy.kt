@@ -24,6 +24,12 @@ internal class WakeDecisionPolicy {
         lastHeyConf = 0.0
     }
 
+    /** Clears in-flight partial confirmation counters while preserving any staged split-"hey". */
+    fun clearPartialState() {
+        partialHits = 0
+        sawStablePartial = false
+    }
+
     /**
      * Evaluates a partial text update. Returns true when "hey tv" has been stable for
      * [PARTIAL_CONFIRM_BLOCKS] consecutive frames and should trigger lattice verification.
@@ -151,8 +157,10 @@ internal class WakeDecisionPolicy {
     }
 
     companion object {
-        const val PARTIAL_CONFIRM_BLOCKS: Int = 3 // 300 ms stable "hey tv" partial before lattice check
-        const val SPLIT_WINDOW_SAMPLES: Long = 14400L // 0.90 s acoustic gap between "hey" and "tv"
+        // Wait ~500 ms after "hey tv" first appears so deliberate/multi-syllable "T-V" finishes
+        // before forcing lattice finalization (avoids chopping "tv" mid-word at ~230 ms).
+        const val PARTIAL_CONFIRM_BLOCKS: Int = 5
+        const val SPLIT_WINDOW_SAMPLES: Long = 16000L // 1.00 s acoustic gap between "hey" and "tv"
 
         fun endsWithWake(text: String?): Boolean {
             if (text.isNullOrEmpty()) return false

@@ -518,6 +518,118 @@ class HostApiBoundaryE2ETests(unittest.TestCase):
         self.assertEqual(st_key, 422)
         self.assertIn("single non-empty line", body_key["error"])
 
+    def test_voice_and_voice_step_run_multi_step_autonomous_loop_and_honor_done(self) -> None:
+        apps = [
+            {
+                "key": "youtube",
+                "label": "YouTube",
+                "package": "com.google.android.youtube.tv",
+                "capabilities": ["launch", "search:action", "deeplink:youtube"],
+            }
+        ]
+        # Step 1 returns an action with done=False when max_steps=4; Step 2 returns tool="done" -> done=True.
+        step_decisions = iter(
+            [
+                {
+                    "tool": "app_search",
+                    "value": "lofi beats",
+                    "target_app": "youtube",
+                    "x": None,
+                    "y": None,
+                    "node_index": None,
+                    "keys": None,
+                },
+                {
+                    "tool": "done",
+                    "value": "Playing lofi beats on YouTube",
+                    "target_app": None,
+                    "x": None,
+                    "y": None,
+                    "node_index": None,
+                    "keys": None,
+                },
+            ]
+        )
+        seen_contexts: list[object] = []
+
+        def fake_plan(text: str, _registry: object, **_kwargs: object) -> dict[str, object]:
+            seen_contexts.append(_kwargs.get("step_context"))
+            return next(step_decisions)
+
+        pcm_b64 = __import__("base64").b64encode(b"\x01\x00" * 4000).decode("ascii")
+        with (
+            mock.patch.object(
+                indic_tv, "transcribe", return_value="find something chill and play the second video"
+            ),
+            mock.patch.object(indic_tv.dialogue_manager._planner, "plan", side_effect=fake_plan),
+        ):
+            st1, _, body1 = self._request(
+                "POST",
+                "/voice",
+                body={
+                    "audio_b64": pcm_b64,
+                    "apps": apps,
+                    "session": "loop-session-1",
+                    "max_steps": 4,
+                },
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(body1["action"], "app_search:youtube:lofi beats")
+            self.assertFalse(body1["done"])
+
+            st2, _, body2 = self._request(
+                "POST",
+                "/voice/step",
+                body={
+                    "transcript": body1["text"],
+                    "apps": apps,
+                    "session": "loop-session-1",
+                    "step": 2,
+                    "max_steps": 4,
+                    "history": [{"step": 1, "action": body1["action"], "ok": True, "error": ""}],
+                    "media_playing": True,
+                    "stuck_hint": False,
+                    "screen": {
+                        "width": 1920,
+                        "height": 1080,
+                        "package": "com.google.android.youtube.tv",
+                        "nodes": [],
+                    },
+                },
+            )
+            self.assertEqual(st2, 200)
+            self.assertTrue(body2["done"])
+            self.assertEqual(body2["summary"], "Playing lofi beats on YouTube")
+
+        self.assertEqual(len(seen_contexts), 2)
+        self.assertEqual(seen_contexts[0]["step"], 1)  # type: ignore[index]
+        self.assertEqual(seen_contexts[1]["step"], 2)  # type: ignore[index]
+        self.assertTrue(seen_contexts[1]["media_playing"])  # type: ignore[index]
+
+    def test_voice_step_rejects_unauthenticated_and_out_of_bounds_steps(self) -> None:
+        st_unauth, _, _ = self._request(
+            "POST",
+            "/voice/step",
+            token=None,
+            body={"transcript": "play next", "step": 2, "max_steps": 4},
+        )
+        self.assertEqual(st_unauth, 403)
+
+        st_oob, _, body_oob = self._request(
+            "POST",
+            "/voice/step",
+            body={"transcript": "play next", "step": 5, "max_steps": 4},
+        )
+        self.assertEqual(st_oob, 400)
+        self.assertIn("max_steps", body_oob["error"])
+
+        st_empty, _, _ = self._request(
+            "POST",
+            "/voice/step",
+            body={"transcript": "   ", "step": 2, "max_steps": 4},
+        )
+        self.assertEqual(st_empty, 400)
+
         st_asr, _, body_asr = self._request(
             "POST",
             "/config",

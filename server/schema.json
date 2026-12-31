@@ -16,6 +16,8 @@
         "nuvio_series",
         "control",
         "screen_select",
+        "wait_ms",
+        "done",
         "clarify",
         "none"
       ]
