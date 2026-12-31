@@ -1,31 +1,25 @@
-# `android/` — Android TV Kotlin Client
+# `android/` — Android TV Kotlin & Compose Client
 
-## Scope & Architecture
+## What & Why
 
-- **100% Kotlin (`package local.tvvoice`)** targeting Android TV API 30+ (compiled against Android 35 SDK for API 33+ `GLOBAL_ACTION_DPAD_*` constants).
-- **Pure-Kotlin DSP & Policy Core** (zero Android framework imports so `e2e-kotlin/` tests the exact production files directly):
-  - `FloatDecimator.kt` — 15-tap linear-phase FIR 48 kHz float -> 16 kHz mono decimator.
-  - `AudioFrontend.kt` — 90 Hz Butterworth HPF + adaptive -20 dBFS speech conditioning + linear fixed-gain mode.
-  - `AudioTimeline.kt` — absolute sample-indexed circular buffer (zero cumulative timestamp drift).
-  - `ContinuousHandoffBuffer.kt` — single-owner zero-gap wake-to-command audio handoff with 350 ms pre-roll and explicit overflow discontinuity.
-  - `WakeDecisionPolicy.kt` — SSoT wake confirmation & acoustic-gap split-phrase policy.
-  - `SmartEndpointDetector.kt` — thoughtful-speaker endpointing with epoch-based stale preview cancellation and pause throttling.
-- **Hardware & OS Integration** (100% standard Android SDK/HAL APIs):
-  - `WakeService.kt`, `Voice.kt`, `VoiceOverlayViews.kt`, `MicCoordinator.kt`, `CaptureProfileSelector.kt`, `PlaybackFocusController.kt`.
-  - `WakeDetector.kt`, `WakeDetectorFactory.kt`, `MicroWakeNative.kt`, `MicroWakeWordDetector.kt`, `VoskWakeDetector.kt`, `SpeechActivityDetector.kt`, `MicroVad.kt`.
-  - `Assistant.kt`, `Sessions.kt`, `Recognizer.kt`, `Shortcut.kt`, `ScreenController.kt`, `AccessibilityDpadExecutor.kt`, `AppCapabilityRegistry.kt`, `VoiceClient.kt`.
+- **100% Kotlin (`package local.tvvoice`)** targeting Android TV & Fire OS API 30+ (`minSdk = 30`, `targetSdk = 30`, `compileSdk = 37` for `com.composables:ui:0.2.0` + `com.composables:icons-lucide:1.0.0`, built via Gradle 9.6.0 / AGP 9.5.3).
+- **Pure-Kotlin DSP & Policy Core** (zero Android framework imports so `e2e-kotlin/` executes the exact production files directly on JVM):
+  - `FloatDecimator.kt`, `AudioFrontend.kt`, `AudioTimeline.kt`, `ContinuousHandoffBuffer.kt`, `WakeDecisionPolicy.kt`, `SmartEndpointDetector.kt`.
+- **10-Foot Composables UI**: `SettingsActivity.kt`, `SettingsUi.kt`, `HostSetupActivity.kt` built on `ComposablesTheme` dark mode (`ButtonStyle.Outlined`/`Secondary` for dark resting/focused cards—avoid `ButtonStyle.Ghost` in `0.2.0` which paints a gray background).
+- **Unified Autonomous Loop & Pipelines**: `VoicePipelineContracts.kt`, `VoiceClient.kt`, `VoiceSettings.kt` share the bounded Observe → Act → Verify loop (`1` / `4` / `6` steps) across both **Local LAN Host** (`/voice` + `/voice/step`) and **Standalone On-TV** modes.
+- **Sideload & Reboot Wake Persistence**: `WakeService.ensureStarted()` is invoked from `Shortcut.onServiceConnected()`, `Assistant.onReady()`, `SettingsActivity.onResume()`, and `WakeBootReceiver` (`MY_PACKAGE_REPLACED` / `BOOT_COMPLETED`).
 
-## Performance & Binary-Contract Invariants
+## Special Commands & Gotchas
 
-- **DSP Hot Loops**: Use primitive arrays ONLY (`FloatArray`, `DoubleArray`, `ByteArray`, `IntArray`), hoist fields into local variables, and never allocate objects/lambdas/boxed collections inside per-frame audio callbacks.
-- **Kotlin Compiler Flags**: `build.sh` compiles with `-jvm-target 1.8 -no-reflect -Xno-param-assertions -Xno-call-assertions -Xno-receiver-assertions` and `d8 --release` (or optional R8 full mode via `proguard-rules.pro`). Keep `FloatDecimator` and `AudioFrontend` at **0** `Intrinsics` references in bytecode.
-- **JNI Compatibility**: Keep `MicroWakeNative` methods `@JvmStatic external` with exact signatures matching `mww_android/mww_jni.cpp`.
-- **Multi-ABI**: `build.sh` dynamically packages all ABIs present under `lib/` (`armeabi-v7a`, `arm64-v8a`, `x86_64`).
-- **Config Hygiene**: `VoiceClient.kt` reads relay URL from `res/raw/endpoint.txt` and bearer token from `res/raw/token.txt`. Never hardcode IPs or secrets in `.kt` files.
+- **Build APK**: `JAVA_HOME=<jdk21> ANDROID_HOME=<sdk> TARGET_ABIS="armeabi-v7a" ./build.sh` (outputs `android/voice.apk`; build dir is `../build/android`).
+- **Lint Kotlin**: `ktlint "android/*.kt" "android/*.kts"` (uses `.editorconfig` with `ktlint_function_naming_ignore_when_annotated_with = Composable`).
+- **Android SDK CLI**: Use `android sdk install platforms/android-37.0` (modern replacement for `sdkmanager`).
+- **Never `am force-stop local.tvvoice`** on a real TV during testing—Android clears `enabled_accessibility_services` on `force-stop`; use `adb install -r` + `am start -W -n local.tvvoice/.SettingsActivity --activity-clear-top`.
+- **DSP Bytecode Invariant**: Keep `FloatDecimator` and `AudioFrontend` at **0** Kotlin `Intrinsics` references and zero per-frame allocations. Keep `MicroWakeNative` `@JvmStatic external` JNI signatures intact.
+- **Config Hygiene**: Never commit `local.p12`, `res/raw/endpoint.txt`, `res/raw/token.txt`, `res/raw/tvca.crt`, `assets/model.zip`, or `lib/*.so`.
 
-## Build & Lint
+<!-- BEGIN AUTO-INDEX -->
+## Auto-Indexed Layout
 
-```bash
-ktlint "android/*.kt"
-ANDROID_BUILD_TOOLS=/path/to/build-tools ANDROID_SDK_JAR=/path/to/android-35/android.jar ./build.sh
-```
+- **Files:** `AccessibilityDpadExecutor.kt`, `AndroidManifest.xml`, `AppCapabilityRegistry.kt`, `AppExitController.kt`, `Assistant.kt`, `AudioFrame.kt`, `AudioFrontend.kt`, `AudioTimeline.kt`, `CaptureProfileSelector.kt`, `ContinuousHandoffBuffer.kt`, `FloatDecimator.kt`, `HostConfigClient.kt`, `HostSetupActivity.kt`, `LanTlsTrust.kt`, `LlmProvider.kt`, `MicCoordinator.kt`, `MicroVad.kt`, `MicroWakeNative.kt`, `MicroWakeWordDetector.kt`, `PipelineMetrics.kt`, `PlaybackFocusController.kt`, `Recognizer.kt`, `ScreenController.kt`, `SecretStore.kt`, `Sessions.kt`, … (+27 more)
+<!-- END AUTO-INDEX -->

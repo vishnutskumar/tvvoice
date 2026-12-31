@@ -122,3 +122,10 @@ repos:
         entry: python3 scripts/check_no_pii.py
         language: system
         types: [text]
+
+      - id: sync-agents-md
+        name: Sync per-folder AGENTS.md guides and routing table
+        entry: python3 scripts/sync_agents_md.py
+        language: system
+        pass_filenames: false
+        always_run: true

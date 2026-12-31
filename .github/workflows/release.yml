@@ -254,12 +254,20 @@ jobs:
         run: |
           set -euo pipefail
           ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
-          set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
-          set -o pipefail
           if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
-            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-37.0"
+            ANDROID_CLI="$(command -v android || find "$ANDROID_HOME/cmdline-tools" -name android 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$ANDROID_CLI" ]; then
+              set +o pipefail
+              yes | "$ANDROID_CLI" sdk --sdk="$ANDROID_HOME" install "platforms/android-37.0" || true
+              set -o pipefail
+            fi
+            if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+              SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)"
+              set +o pipefail
+              yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+              set -o pipefail
+              "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-37.0"
+            fi
           fi
           mkdir -p "$HOME/.cache/tvvoice-android-deps"
           if [ ! -f "$HOME/.cache/tvvoice-android-deps/model.zip" ]; then

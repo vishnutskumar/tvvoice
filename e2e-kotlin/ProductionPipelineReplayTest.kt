@@ -231,7 +231,25 @@ object ProductionPipelineReplayTest {
                 100_000L,
                 hadStablePartial = false
             )
-            check(!tooFar.accepted, "Split hey->tv >0.9 s acoustic gap must be rejected")
+            check(!tooFar.accepted, "Split hey->tv >1.0 s acoustic gap must be rejected")
+
+            // Forced partial check returning only "hey" must preserve staged-hey when clearPartialState() is called
+            val staged = policy.evaluateFinal(
+                listOf(WakeDecisionPolicy.WordToken("hey", 0.10, 0.45, 0.72)),
+                200_000L,
+                hadStablePartial = true
+            )
+            check(!staged.accepted && staged.reason == "staged-hey", "Expected staged-hey")
+            policy.clearPartialState()
+            val trailingTv = policy.evaluateFinal(
+                listOf(WakeDecisionPolicy.WordToken("tv", 0.05, 0.45, 0.92)),
+                210_400L, // +0.65 s after hey end
+                hadStablePartial = false
+            )
+            check(
+                trailingTv.accepted && trailingTv.reason == "split-hey-tv",
+                "Trailing tv after premature partial verification must wake via split-hey-tv"
+            )
         }
 
         runTest("endpoint_detector_cancels_stale_complete_on_resume_and_discards_stale_epoch_preview") {

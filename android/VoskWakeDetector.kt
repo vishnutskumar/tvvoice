@@ -97,7 +97,12 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
                 anchored = false
                 metrics?.resets?.incrementAndGet()
                 val match = evaluateJson(finalJson, "vosk-partial-verified", true, playbackActive)
-                policy.reset()
+                if (match != null) {
+                    policy.reset()
+                } else {
+                    // Preserve any staged "hey" so a trailing "tv" after a premature final still wakes.
+                    policy.clearPartialState()
+                }
                 return match
             }
         } catch (malformed: JSONException) {

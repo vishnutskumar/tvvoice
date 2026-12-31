@@ -45,7 +45,7 @@
     },
     {
       "api": 36,
-      "image": "google-tv",
+      "image": "android-tv",
       "abi": "x86_64"
     }
   ],

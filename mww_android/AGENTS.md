@@ -16,3 +16,9 @@
   - `Java_local_tvvoice_MicroWakeNative_nativeClose`
 - Target standard Android NDK ABIs (`armeabi-v7a` and `arm64-v8a`); never hardcode SoC-private instructions or paths.
 - Never commit `.so`, `.tflite`, `.wav`, or downloaded third-party checkouts (`litert/`, `pymicro-features/`).
+
+<!-- BEGIN AUTO-INDEX -->
+## Auto-Indexed Layout
+
+- **Files:** `build_eval_mixtures.py`, `mww_jni.cpp`, `mww_runner.cpp`
+<!-- END AUTO-INDEX -->
