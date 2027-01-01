@@ -31,36 +31,23 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openssl git android-tools-adb libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Bundle Node.js 22 + all major subscription agent CLIs inside the image so users can pick
-# and sign into any tool directly from TV Voice Settings without rebuilding the container.
+# Agent CLIs are installed into the data volume when the user runs setup.
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+COPY --from=node-runtime /usr/local/LICENSE /usr/share/doc/nodejs/copyright
 RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && npm install -g --no-audit --no-fund \
-      @openai/codex \
-      @anthropic-ai/claude-code \
-      @google/gemini-cli \
-      @github/copilot \
-      opencode-ai \
-      @xai-official/grok \
-      @oh-my-pi/pi-coding-agent \
-    && npm cache clean --force
+    && npm --version
 
 # Install uv for fast, reproducible multi-arch Python dependency installs
 COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-RUN uv pip install --system --no-cache \
-    "faster-whisper>=1.1.0" \
-    "numpy>=1.26.0" \
-    "androidtvremote2>=0.2.0"
-
-# On x86_64 (amd64), include CUDA 12 cuBLAS/cuDNN runtime libs so GPU acceleration works automatically
-# when launched with docker-compose.gpu.yml, while still running cleanly on CPU when no GPU is attached.
-RUN if [ "$TARGETARCH" = "amd64" ]; then \
-      uv pip install --system --no-cache "nvidia-cublas-cu12" "nvidia-cudnn-cu12"; \
+COPY server/requirements*.txt /app/server/
+RUN uv pip install --system --no-cache -r /app/server/requirements.txt \
+    && if [ "$TARGETARCH" = "amd64" ]; then \
+        uv pip install --system --no-cache -r /app/server/requirements-cuda.txt; \
     fi
 
 # Pre-download Whisper CTranslate2 models into /opt/tvvoice/models so the container works offline on first start.
@@ -69,6 +56,7 @@ RUN mkdir -p /opt/tvvoice/models && python3 -c "import os; from faster_whisper.u
     models = raw.split() if raw else (['small.en', 'large-v3-turbo'] if os.environ.get('TARGETARCH') == 'amd64' else ['small.en']); \
     [print('Preloading', m, '->', download_model(m, output_dir=f'/opt/tvvoice/models/{m}'), flush=True) for m in models]"
 
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/tvvoice/
 COPY targets.json /app/targets.json
 COPY server/ /app/server/
 

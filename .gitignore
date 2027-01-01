@@ -70,6 +70,8 @@ server/host_config.json
 android/assets/*
 !android/assets/fonts/
 !android/assets/fonts/*.ttf
+!android/assets/licenses/
+!android/assets/licenses/*.txt
 mww_train/real_audio/
 mww_train/data/
 mww_train/features/

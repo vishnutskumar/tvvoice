@@ -10,6 +10,7 @@
 ## Special Commands & Gotchas
 
 - Keep the hook’s Python formatting aligned with the Ruff version in `.pre-commit-config.yaml`.
+- The setup scripts ask for a TV LAN address and hand the terminal to the host's agent menu and vendor sign-in. Explicit flags or environment variables supply preselected values.
 
 - **Shell syntax check**: `bash -n scripts/*.sh` (enforced by `prek` `shell-syntax` hook).
 - **Regenerate `AGENTS.md` indexes**: `python3 scripts/sync_agents_md.py` (`--no-llm` / `TVVOICE_AGENTS_LLM=0` for deterministic-only, `TVVOICE_AGENTS_CLI=claude` to prefer a specific CLI, `--check` for read-only verification).

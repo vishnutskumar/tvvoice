@@ -4,10 +4,11 @@
 # Usage:
 #   irm https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.ps1 | iex
 #   $env:TVVOICE_TV_IP="<TV_LAN_IP>"; irm https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.ps1 | iex
-#   .\scripts\setup.ps1 [-TvIp <TV_LAN_IP>] [-Dir <PATH>] [-Cpu] [-Build] [-SkipTv] [-Ref <REF>]
+#   .\scripts\setup.ps1 [-TvIp <TV_LAN_IP>] [-Agent <ID>] [-Dir <PATH>] [-Cpu] [-Build] [-SkipTv] [-Ref <REF>]
 [CmdletBinding()]
 param(
     [string]$TvIp = $env:TVVOICE_TV_IP,
+    [string]$Agent = $env:TVVOICE_AGENT,
     [string]$Dir = $env:TVVOICE_DIR,
     [switch]$Cpu,
     [switch]$Build,
@@ -53,6 +54,12 @@ function Test-NvidiaDocker {
 
 Assert-DockerReady
 
+if ([string]::IsNullOrWhiteSpace($TvIp) -and (-not $SkipTv) -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    Write-Host ""
+    Write-Host "Optional: Enable network ADB on your TV and enter its LAN IP to install & pair now"
+    $TvIp = (Read-Host "TV LAN IP (or press Enter to skip)").Trim()
+}
+
 if ([string]::IsNullOrWhiteSpace($Dir)) {
     if ((Test-Path ".\docker-compose.yml") -and (Test-Path ".\Dockerfile")) {
         $Dir = "."
@@ -97,10 +104,18 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)" }
     }
 
-    if ([string]::IsNullOrWhiteSpace($TvIp) -and (-not $SkipTv) -and [Environment]::UserInteractive) {
-        Write-Host ""
-        Write-Host "Optional: Enable network ADB on your TV and enter its LAN IP to install & pair now"
-        $TvIp = (Read-Host "TV LAN IP (or press Enter to skip)").Trim()
+    & docker compose exec -T tvvoice test -f /app/server/agent_setup.py
+    if ($LASTEXITCODE -eq 0) {
+        $AgentArgs = @("tvvoice", "setup-agent")
+        if (-not [string]::IsNullOrWhiteSpace($Agent)) {
+            $AgentArgs += @("--", $Agent)
+        }
+        & docker compose run --rm @AgentArgs
+        if ($LASTEXITCODE -ne 0) { throw "Agent setup failed (exit $LASTEXITCODE)." }
+    } elseif (-not [string]::IsNullOrWhiteSpace($Agent)) {
+        throw "Agent selection requires a newer TV Voice host image. Update the image or build it from source."
+    } else {
+        Write-Host "This host image predates guided agent setup. Sign in under AI & Host on the TV."
     }
 
     if (-not [string]::IsNullOrWhiteSpace($TvIp)) {

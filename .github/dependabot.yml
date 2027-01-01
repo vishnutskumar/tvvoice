@@ -29,3 +29,14 @@ updates:
     directory: "/"
     patterns: ["*"]
     multi-ecosystem-group: weekly-dependencies
+
+  - package-ecosystem: npm
+    directory: "/server"
+    patterns: ["*"]
+    multi-ecosystem-group: weekly-dependencies
+
+  - package-ecosystem: pip
+    directory: "/server"
+    patterns: ["*"]
+    versioning-strategy: increase
+    multi-ecosystem-group: weekly-dependencies

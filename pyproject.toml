@@ -3,6 +3,7 @@ name = "tvvoice"
 version = "1.0.0"
 description = "Local-wake far-field Android TV Voice Assistant with multi-orchestrator support"
 requires-python = ">=3.10"
+license = "MIT"
 
 [tool.ruff]
 line-length = 110

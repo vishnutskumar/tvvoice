@@ -4,6 +4,7 @@
 Responsibilities:
 - Bootstraps durable credentials (Bearer token + local TLS cert/key) inside TVVOICE_DATA_DIR
   on first run so `docker compose up -d` works out-of-the-box as an always-on background service.
+- Installs user-selected CLI agents and signs in through the vendor CLI.
 - Supports one-time interactive TV Remote v2 pairing via `pair <tv_ip> [tv_id]`.
 - Supervises both `indic_tv.py` (ASR + planner) and `lan/relay.py` (TLS relay), forwarding
   SIGTERM/SIGINT cleanly and exiting non-zero if either child crashes so Docker restarts it.
@@ -523,7 +524,12 @@ def install_apk_on_tv(args: list[str], data_dir: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    data_dir = Path(os.environ.get("TVVOICE_DATA_DIR", "/data"))
+    data_dir = Path(os.environ.get("TVVOICE_DATA_DIR", "/data")).resolve()
+    os.environ["PATH"] = f"{data_dir / 'agents' / 'bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+    if len(argv) >= 2 and argv[1] in ("install-agent", "setup-agent"):
+        from agent_setup import main as agent_setup
+
+        return agent_setup(argv[1:], data_dir)
     if len(argv) >= 2 and argv[1] == "install-apk":
         return install_apk_on_tv(argv[2:], data_dir)
     if len(argv) >= 2 and argv[1] == "pair":
