@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.0.0](https://github.com/vishnutskumar/tvvoice/compare/v0.2.1...v1.0.0) (2027-01-01)
+
+
+### Features
+
+* **android:** add guided TV mic calibration, flat-passband 31-tap FIR, and live sensitivity controls ([#8](https://github.com/vishnutskumar/tvvoice/issues/8)) ([cfa833a](https://github.com/vishnutskumar/tvvoice/commit/cfa833a2f3f01c33828eca493e7a843e1705a39a))
+* **setup:** add cross-platform setup scripts (POSIX sh and Windows PowerShell) ([#9](https://github.com/vishnutskumar/tvvoice/issues/9)) ([b0bf2a3](https://github.com/vishnutskumar/tvvoice/commit/b0bf2a32400121c6180cd8fce8eab9de8c7fd05a))
+
+
+### Bug Fixes
+
+* **ci:** preserve full history for pull request diffs ([#12](https://github.com/vishnutskumar/tvvoice/issues/12)) ([6cc1092](https://github.com/vishnutskumar/tvvoice/commit/6cc10928baef61d7c319c777a8dfd19083755863))
+
+
+### Documentation
+
+* show the scripted Docker setup in the README ([#14](https://github.com/vishnutskumar/tvvoice/issues/14)) ([91fb51d](https://github.com/vishnutskumar/tvvoice/commit/91fb51d8f12c991051050b4d3556c78225131779))
+
 ## [0.2.1](https://github.com/vishnutskumar/tvvoice/compare/v0.2.0...v0.2.1) (2027-01-01)
 
 
