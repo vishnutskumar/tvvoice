@@ -24,6 +24,78 @@ import host_auth  # noqa: E402
 import remote_v2  # noqa: E402
 
 
+@unittest.skipIf(os.name == "nt", "The Docker host installer runs in a Linux container.")
+class ContainerAgentSetupTests(unittest.TestCase):
+    def test_interactive_setup_reprompts_and_uses_the_selected_agent(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"TVVOICE_DATA_DIR": tmp, "TVVOICE_ORCHESTRATOR": "codex"}),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            mock.patch("builtins.input", side_effect=["unknown", "2"]) as prompt,
+            mock.patch("agent_setup.install_agent") as install,
+            mock.patch("agent_setup.sign_in", return_value=False) as sign_in,
+        ):
+            self.assertEqual(docker_entrypoint.main(["docker_entrypoint.py", "setup-agent"]), 1)
+            self.assertEqual(prompt.call_count, 2)
+            self.assertEqual(install.call_args.args[0].id, "claude-code")
+            self.assertEqual(sign_in.call_args.args[0].id, "claude-code")
+            self.assertFalse((Path(tmp) / "host_config.json").exists())
+
+    def test_setup_installs_selected_agent_signs_in_and_reuses_volume(self) -> None:
+        commands = []
+
+        def fake_npm(args, **kwargs):
+            commands.append(args)
+            self.assertEqual(args[0], "npm")
+            self.assertEqual(len([part for part in args if part.startswith("@")]), 1)
+            self.assertTrue(args[-1].startswith("@anthropic-ai/claude-code@"))
+            binary = Path(args[args.index("--prefix") + 1]) / "bin" / "claude"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        def fake_login(args, *, env):
+            self.assertEqual(args, ["claude", "auth", "login"])
+            self.assertIsNotNone(shutil.which("claude", path=env["PATH"]))
+            profile = Path(env["CLAUDE_CONFIG_DIR"])
+            (profile / ".credentials.json").write_text("{}", encoding="utf-8")
+            return 0
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"TVVOICE_DATA_DIR": tmp, "TVVOICE_ORCHESTRATOR": "codex"}),
+            mock.patch("agent_setup.subprocess.run", side_effect=fake_npm),
+            mock.patch("agent_setup.subprocess.call", side_effect=fake_login) as login,
+        ):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            args = ["docker_entrypoint.py", "setup-agent", "claude-code"]
+            self.assertEqual(docker_entrypoint.main(args), 0)
+            config = json.loads((Path(tmp) / "host_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(config["orchestrator"], "claude-code")
+            self.assertTrue((Path(tmp) / "agents" / "bin" / "claude").is_symlink())
+            self.assertEqual(docker_entrypoint.main(["docker_entrypoint.py", "setup-agent"]), 0)
+            self.assertEqual(len(commands), 1)
+            login.assert_called_once()
+
+    def test_failed_install_or_unknown_agent_does_not_select_an_agent(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"TVVOICE_DATA_DIR": tmp, "TVVOICE_ORCHESTRATOR": "codex"}),
+            mock.patch("agent_setup.subprocess.run", side_effect=OSError("registry offline")) as npm,
+            mock.patch("agent_setup.subprocess.call") as login,
+        ):
+            self.assertEqual(
+                docker_entrypoint.main(["docker_entrypoint.py", "setup-agent", "unknown-agent"]), 1
+            )
+            npm.assert_not_called()
+            self.assertEqual(
+                docker_entrypoint.main(["docker_entrypoint.py", "setup-agent", "claude-code"]), 1
+            )
+            npm.assert_called_once()
+            login.assert_not_called()
+            self.assertFalse((Path(tmp) / "host_config.json").exists())
+
+
 class DockerHostConfigTests(unittest.TestCase):
     def test_relay_paths_use_data_dir_when_set(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -312,7 +384,17 @@ class CrossPlatformSetupScriptTests(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
             run_res = subprocess.run(
-                ["sh", str(setup_sh), "--dir", str(repo_copy), "--cpu", "--tv", "192.0.2.55"],
+                [
+                    "sh",
+                    str(setup_sh),
+                    "--dir",
+                    str(repo_copy),
+                    "--cpu",
+                    "--agent",
+                    "claude-code",
+                    "--tv",
+                    "192.0.2.55",
+                ],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -323,7 +405,9 @@ class CrossPlatformSetupScriptTests(unittest.TestCase):
             self.assertIn("compose version", logged)
             self.assertIn("pull", logged)
             self.assertIn("up -d", logged)
+            self.assertIn("setup-agent -- claude-code", logged)
             self.assertIn("compose run --rm tvvoice install-apk 192.0.2.55", logged)
+            self.assertLess(logged.index("setup-agent"), logged.index("install-apk"))
 
     def test_windows_powershell_setup_script_has_expected_flags_and_parity(self) -> None:
         setup_ps1 = self.REPO_ROOT / "scripts" / "setup.ps1"
@@ -331,6 +415,8 @@ class CrossPlatformSetupScriptTests(unittest.TestCase):
         src = setup_ps1.read_text(encoding="utf-8")
         for expected in (
             "[string]$TvIp",
+            "[string]$Agent",
+            "setup-agent",
             "[string]$Dir",
             "[switch]$Cpu",
             "[switch]$Build",

@@ -16,6 +16,7 @@ import os
 import platform
 import shutil
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -59,6 +60,8 @@ class OrchestratorSpec:
     auth_env_var: str
     auth_subdir: str
     aliases: tuple[str, ...] = ()
+    npm_package: str | None = None
+    npm_runtime: tuple[str, str] | None = None
 
 
 ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
@@ -67,6 +70,7 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="OpenAI Codex",
         subscription_label="ChatGPT Plus / Pro / API",
         binary="codex",
+        npm_package="@openai/codex",
         default_model="gpt-6-luna",
         models=("gpt-6-luna", "gpt-5.4", "gpt-5.3-codex", "o4-mini"),
         efforts=("low", "medium", "high", "xhigh"),
@@ -78,6 +82,7 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="Claude Code",
         subscription_label="Claude Pro / Max / Team",
         binary="claude",
+        npm_package="@anthropic-ai/claude-code",
         default_model="sonnet",
         models=("sonnet", "opus", "haiku"),
         efforts=("low", "medium", "high"),
@@ -102,6 +107,7 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="Gemini CLI",
         subscription_label="Google One AI / Code Assist",
         binary="gemini",
+        npm_package="@google/gemini-cli",
         default_model="gemini-2.5-flash",
         models=("gemini-2.5-flash", "gemini-2.5-pro"),
         efforts=("low", "medium", "high"),
@@ -114,6 +120,7 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="GitHub Copilot CLI",
         subscription_label="GitHub Copilot Pro / Business",
         binary="copilot",
+        npm_package="@github/copilot",
         default_model="claude-sonnet-4.5",
         models=("claude-sonnet-4.5", "gpt-5", "gemini-2.5-pro"),
         efforts=("low", "medium", "high"),
@@ -126,6 +133,7 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="Grok CLI",
         subscription_label="SuperGrok / X Premium+ / xAI",
         binary="grok",
+        npm_package="@xai-official/grok",
         default_model="grok-4",
         models=("grok-4", "grok-3-mini"),
         efforts=("low", "medium", "high"),
@@ -150,6 +158,7 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="OpenCode",
         subscription_label="Multi-Provider Subscriptions / BYOK",
         binary="opencode",
+        npm_package="opencode-ai",
         default_model="anthropic/claude-sonnet-4-5",
         models=("anthropic/claude-sonnet-4-5", "openai/gpt-5", "google/gemini-2.5-flash"),
         efforts=("low", "medium", "high"),
@@ -161,10 +170,12 @@ ORCHESTRATOR_SPECS: tuple[OrchestratorSpec, ...] = (
         display_name="Oh My Pi (omp)",
         subscription_label="Multi-Provider Subscriptions / BYOK",
         binary="omp",
+        npm_package="@oh-my-pi/pi-coding-agent",
+        npm_runtime=("bun", "bun"),
         default_model="sonnet",
         models=("sonnet", "opus", "gpt-5"),
         efforts=("low", "medium", "high"),
-        auth_env_var="OMP_HOME",
+        auth_env_var="PI_CODING_AGENT_DIR",
         auth_subdir="omp",
     ),
     OrchestratorSpec(
@@ -221,6 +232,8 @@ def resolve_profile_env(orchestrator_id: str, profile: str) -> dict[str, str]:
     clean_profile = (profile or "default").strip() or "default"
     target = profile_dir(orchestrator_id, clean_profile)
     env: dict[str, str] = {spec.auth_env_var: str(target)}
+    if orchestrator_id == "opencode":
+        env["XDG_DATA_HOME"] = str(target)
     allowed_key = TOOL_API_KEY_ENV.get(orchestrator_id, "API_KEY")
     dotenv = load_profile_dotenv(orchestrator_id, clean_profile)
     if allowed_key in dotenv:
@@ -432,9 +445,16 @@ class HostConfigStore:
 
             p = self._path()
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(current, indent=2, sort_keys=True), encoding="utf-8")
-            tmp.replace(p)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=p.parent, delete=False
+            ) as handle:
+                tmp = Path(handle.name)
+                try:
+                    json.dump(current, handle, indent=2, sort_keys=True)
+                    handle.close()
+                    tmp.replace(p)
+                finally:
+                    tmp.unlink(missing_ok=True)
         return self.resolve_config()
 
     @staticmethod

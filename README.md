@@ -18,35 +18,52 @@ TV Voice supports ARM devices with Android API 30 or later, including Android TV
 
 ## Quick setup with Docker
 
-Connect your TV and Docker host to the same network. Docker runs on Linux, macOS, Windows, and Raspberry Pi (`amd64` and `arm64`). Enable network ADB on your TV and note its LAN IP (`<TV_LAN_IP>`) from TV Network settings.
+Install Docker with Compose v2 on the host. TV Voice supports Linux, macOS, Windows, and Raspberry Pi hosts (`amd64` and `arm64`). [Docker installation guide](https://docs.docker.com/get-docker/)
+
+Connect the host and TV to the same network. Enable network ADB on the TV and find its LAN IP in the TV's network settings. Setup prompts for that address.
 
 **1. Run the setup script.** Downloads the Compose files, auto-enables host GPUs/NPUs (NVIDIA CUDA, `/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) with automatic CPU fallback, pulls the prebuilt multi-arch Docker image and starts the host, and installs + pairs the right TV Voice APK on your TV.
 
 **macOS, Linux, Raspberry Pi, or WSL:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh | sh -s -- --tv <TV_LAN_IP>
+curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh | sh
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-$env:TVVOICE_TV_IP="<TV_LAN_IP>"; irm https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.ps1 | iex
+irm https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.ps1 | iex
 ```
 
-*(Omit `--tv <TV_LAN_IP>` / `$env:TVVOICE_TV_IP` to enter the TV IP interactively or start the host only; add `--cpu` / `$env:TVVOICE_FORCE_CPU="1"` to force CPU mode.)*
+Enter the TV's LAN IP when prompted. For a scripted setup, supply it with `--tv <TV_LAN_IP>` (use `sh -s --` to pass shell options) or set `$env:TVVOICE_TV_IP` in PowerShell.
 
-**2. Approve on the TV.** Choose **Allow** when Android asks about debugging. Docker keeps a compatible APK if it is already installed. Otherwise it selects, verifies, and installs the right APK. It then discovers the host and pairs TV Voice in **Local LAN Host** mode. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button. Choose **No** to review these settings later in **Bringup & Status**.
+**2. Sign in to your host agent.** Choose an agent from the setup menu. Press Enter to keep your current agent or use OpenAI Codex on a new host. Setup installs the selected agent and opens its vendor sign-in. Follow the terminal prompts in your browser. To choose Claude Code, pass `--agent claude-code` after `sh -s --`, or set `$env:TVVOICE_AGENT="claude-code"` before running the PowerShell command. Agent tools and credentials are stored in the Docker data volume.
 
-**3. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent (use **Sign In / Account** if that agent requires an account), and run **Privacy & Wake → Calibrate TV Mic & Room** for hands-free **"Hey TV"** tuning. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing: run `docker compose run --rm tvvoice pair <TV_LAN_IP>` inside the `tvvoice` folder and enter the code displayed on the TV.
+**3. Approve on the TV.** Choose **Allow** when Android asks about debugging. Docker keeps a compatible APK if it is already installed. Otherwise it selects, verifies, and installs the right APK. It then discovers the host and pairs TV Voice in **Local LAN Host** mode. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button. Choose **No** to review these settings later in **Bringup & Status**.
 
-<img src="assets/setup-host-docker.gif" alt="One-command setup walkthrough showing the Docker image download, host startup, ADB approval, TV Voice installation and pairing, and TV permissions" width="820" />
+**4. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent (use **Sign In / Account** if that agent requires an account), and run **Privacy & Wake → Calibrate TV Mic & Room** for hands-free **"Hey TV"** tuning. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing: run `docker compose run --rm tvvoice pair <TV_LAN_IP>` inside the `tvvoice` folder and enter the code displayed on the TV.
+
+<img src="assets/setup-host-docker.gif" alt="Setup walkthrough showing the Docker image pull, host startup, agent install and sign-in, and TV Voice installation and pairing on the same LAN" width="820" />
 
 <details>
 <summary>Find Developer options on your TV</summary>
 
 - **Android TV or Google TV.** Under **Settings → System → About** or **Device Preferences → About**, press OK seven times on **Android TV OS build** or **Build**. Return to **Developer options** and enable network ADB if available. [Android Developer options](https://developer.android.com/studio/debug/dev-options)
 - **Fire OS.** Under **Settings → My Fire TV → About**, press Select seven times on the device name if **Developer Options** is hidden. Go back and enable **ADB Debugging**. [Amazon Fire TV guide](https://developer.amazon.com/docs/fire-tv/connecting-adb-to-device)
+
+</details>
+
+<details>
+<summary>Choose or change your host agent</summary>
+
+Setup supports `codex`, `claude-code`, `gemini-cli`, `copilot`, `grok`, `opencode`, and `omp`. From the `tvvoice` folder, install an agent and complete its sign-in to make it the active agent:
+
+```sh
+docker compose run --rm tvvoice setup-agent claude-code
+```
+
+Use `install-agent` in place of `setup-agent` to add another agent for later selection in **AI & Host**.
 
 </details>
 
@@ -73,7 +90,7 @@ TVs that provide neither local APK installation nor a supported ADB connection n
 ```sh
 git clone https://github.com/vishnutskumar/tvvoice.git
 cd tvvoice
-./scripts/start-host.sh up -d --build
+./scripts/setup.sh --build --skip-tv
 ```
 
 `./scripts/start-host.sh` auto-detects NVIDIA CUDA (`docker-compose.gpu.yml`) and Linux GPU/NPU device nodes (`/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`, `/dev/apex_0`), falling back to CPU when none are present. Set `TVVOICE_FORCE_CPU=1` (or run `docker compose up -d` directly) to stay on CPU.
@@ -101,3 +118,7 @@ prek run --all-files
 uv run --with numpy python -m unittest discover -s server/tests -v
 uv run --with numpy python benchmarks/tv_harness_benchmark.py
 ```
+
+## License
+
+TV Voice's original code is licensed under [MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for dependencies, models, and assets.

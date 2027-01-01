@@ -6,13 +6,14 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh | sh -s -- --tv <TV_LAN_IP>
-#   ./scripts/setup.sh [--tv <TV_LAN_IP>] [--dir <PATH>] [--cpu] [--build] [--skip-tv] [--ref <REF>]
+#   ./scripts/setup.sh [--tv <TV_LAN_IP>] [--agent <ID>] [--dir <PATH>] [--cpu] [--build] [--skip-tv] [--ref <REF>]
 set -eu
 
 REPO_SLUG="${TVVOICE_REPO:-vishnutskumar/tvvoice}"
 REPO_REF="${TVVOICE_REF:-main}"
 INSTALL_DIR="${TVVOICE_DIR:-}"
 TV_IP="${TVVOICE_TV_IP:-}"
+AGENT="${TVVOICE_AGENT:-}"
 FORCE_CPU="${TVVOICE_FORCE_CPU:-0}"
 BUILD_LOCAL="${TVVOICE_BUILD:-0}"
 SKIP_TV="${TVVOICE_SKIP_TV:-0}"
@@ -26,6 +27,7 @@ Usage:
 
 Options:
   --tv <IP>      Install/verify the TV Voice APK and pair the TV at <IP>
+  --agent <ID>   Install and sign in to this agent (default: current agent, or Codex on a new host)
   --dir <PATH>   Directory for Docker Compose files (default: ./tvvoice, or . inside a repo checkout)
   --cpu          Force CPU-only mode (skip GPU/NPU auto-detection)
   --build        Build the host image from source instead of pulling prebuilt GHCR image
@@ -34,7 +36,7 @@ Options:
   -h, --help     Show this help message
 
 Environment variables:
-  TVVOICE_TV_IP, TVVOICE_DIR, TVVOICE_FORCE_CPU=1, TVVOICE_SKIP_TV=1, TVVOICE_REF
+  TVVOICE_TV_IP, TVVOICE_AGENT, TVVOICE_DIR, TVVOICE_FORCE_CPU=1, TVVOICE_SKIP_TV=1, TVVOICE_REF
 EOF
 }
 
@@ -47,6 +49,16 @@ while [ "$#" -gt 0 ]; do
             ;;
         --tv=*)
             TV_IP="${1#*=}"
+            shift
+            ;;
+        --agent)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "Error: --agent requires an agent ID" >&2; exit 2; }
+            AGENT="$2"
+            shift 2
+            ;;
+        --agent=*)
+            AGENT="${1#*=}"
+            [ -n "$AGENT" ] || { echo "Error: --agent requires an agent ID" >&2; exit 2; }
             shift
             ;;
         --dir)
@@ -150,6 +162,12 @@ check_docker() {
 
 check_docker
 
+if [ -z "$TV_IP" ] && [ "$SKIP_TV" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
+    printf '\nOptional: Enable network ADB on your TV and enter its LAN IP to install & pair now\n'
+    printf 'TV LAN IP (or press Enter to skip): '
+    IFS= read -r TV_IP < /dev/tty || TV_IP=""
+fi
+
 # Reuse the current checkout when invoked inside a cloned repository.
 if [ -z "$INSTALL_DIR" ]; then
     if [ -f "./docker-compose.yml" ] && [ -f "./scripts/start-host.sh" ]; then
@@ -201,10 +219,22 @@ else
     run_host_compose up -d
 fi
 
-if [ -z "$TV_IP" ] && [ "$SKIP_TV" != "1" ] && [ -r /dev/tty ]; then
-    printf '\nOptional: Enable network ADB on your TV and enter its LAN IP to install & pair now\n'
-    printf 'TV LAN IP (or press Enter to skip): '
-    IFS= read -r TV_IP < /dev/tty || TV_IP=""
+if docker compose exec -T tvvoice test -f /app/server/agent_setup.py; then
+    # A downloaded script reads stdin from the pipe. Hand sign-in the user's terminal.
+    set -- tvvoice setup-agent
+    if [ -n "$AGENT" ]; then
+        set -- "$@" -- "$AGENT"
+    fi
+    if ( : </dev/tty ) 2>/dev/null; then
+        docker compose run --rm "$@" </dev/tty
+    else
+        docker compose run --rm -T "$@"
+    fi
+elif [ -n "$AGENT" ]; then
+    echo "Agent selection requires a newer TV Voice host image. Update the image or build it from source." >&2
+    exit 1
+else
+    echo "This host image predates guided agent setup. Sign in under AI & Host on the TV."
 fi
 
 if [ -n "$TV_IP" ]; then

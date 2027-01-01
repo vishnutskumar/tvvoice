@@ -8,6 +8,8 @@
 - **`dpad.py`, `remote_v2.py`, `pair_remote.py`**: Zero-ADB D-pad navigation over official Android TV Remote Protocol v2 with TLS SHA-256 pinning and non-replaying `Delivery.UNKNOWN` safety.
 - **`docker_entrypoint.py`**: Container supervisor, first-run TLS/token/pairing bootstrap, and `install-apk` TV enrollment (with Android 10+ Role Manager and Android <10 / Fire OS fallback).
 
+- **`agent_setup.py`**: Installs only the selected agent from `package.json`, saves it in the Docker data volume, and runs vendor sign-in before selecting it.
+
 ## Special Commands & Gotchas
 
 - **Run all tests**: `cd server && uv run --with numpy --with pytest pytest -q tests/`
@@ -18,5 +20,5 @@
 ## Auto-Indexed Layout
 
 - **Subdirectories:** [`lan/`](lan/AGENTS.md), [`tests/`](tests/AGENTS.md)
-- **Files:** `audio_dsp.py`, `capabilities.py`, `catalog.py`, `dialogue.py`, `docker_entrypoint.py`, `dpad.py`, `host_auth.py`, `indic_tv.py`, `orchestrators.py`, `pair_remote.py`, `planner.py`, `remote_v2.py`, `router.py`, `schema.json`
+- **Files:** `agent_setup.py`, `audio_dsp.py`, `capabilities.py`, `catalog.py`, `dialogue.py`, `docker_entrypoint.py`, `dpad.py`, `host_auth.py`, `indic_tv.py`, `orchestrators.py`, `package.json`, `pair_remote.py`, `planner.py`, `remote_v2.py`, `requirements-cuda.txt`, `requirements.txt`, `router.py`, `schema.json`, `uv-LICENSE-MIT.txt`
 <!-- END AUTO-INDEX -->

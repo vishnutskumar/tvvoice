@@ -5,6 +5,12 @@ plugins {
 
 layout.buildDirectory.set(file("../build/android"))
 
+val projectLicenseAssets = layout.buildDirectory.dir("generated/license-assets")
+val copyProjectLicense = tasks.register<Sync>("copyProjectLicense") {
+    from("../LICENSE", "../THIRD_PARTY_NOTICES.md")
+    into(projectLicenseAssets.map { it.dir("licenses") })
+}
+
 val targetMinSdk = providers.gradleProperty("targetMinSdk").orNull?.toIntOrNull() ?: 30
 val targetAbis = providers.gradleProperty("targetAbis").orNull
     ?.split(Regex("[\\s,]+"))
@@ -40,6 +46,7 @@ android {
             kotlin.directories.add(".")
             res.directories.add("res")
             assets.directories.add("assets")
+            assets.directories.add(projectLicenseAssets.get().asFile.path)
             jniLibs.directories.add("lib")
         }
     }
@@ -76,10 +83,10 @@ android {
 
     packaging {
         resources {
-            excludes += setOf(
+            excludes += "META-INF/*.kotlin_module"
+            merges += setOf(
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
-                "META-INF/*.kotlin_module",
                 "META-INF/AL2.0",
                 "META-INF/LGPL2.1"
             )
@@ -97,6 +104,8 @@ android {
         checkReleaseBuilds = false
     }
 }
+
+tasks.named("preBuild") { dependsOn(copyProjectLicense) }
 
 kotlin {
     compilerOptions {

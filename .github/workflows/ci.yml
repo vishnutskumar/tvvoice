@@ -641,6 +641,12 @@ jobs:
           cache-from: type=gha,scope=tvvoice-host-${{ runner.arch }}
           cache-to: type=gha,mode=max,scope=tvvoice-host-${{ runner.arch }}
 
+      - name: Verify the image ships agent setup and no agent binaries
+        run: |
+          docker run --rm --entrypoint python3 tvvoice-host:ci /app/server/agent_setup.py setup-agent --help
+          docker run --rm --entrypoint python3 tvvoice-host:ci -c \
+            "import shutil, sys; sys.path.insert(0, '/app/server'); from orchestrators import ORCHESTRATOR_SPECS; assert not [spec.id for spec in ORCHESTRATOR_SPECS if shutil.which(spec.binary)]"
+
       - name: Smoke-test container entrypoint bootstrap
         run: |
           docker run --rm --entrypoint python3 tvvoice-host:ci -c \

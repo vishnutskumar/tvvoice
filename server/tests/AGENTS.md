@@ -6,6 +6,8 @@
 
 ## Special Commands & Gotchas
 
+- The installer tests use a fake npm executable and vendor login to verify selection, failed installs, and persistent agent reuse.
+
 - **Run suite**: `cd server && uv run --with numpy --with pytest pytest -q tests/`
 - **Sandbox note**: Loopback HTTP E2E tests (`test_host_api_e2e.py`) bind local TCP sockets (`127.0.0.1`); run with local network/loopback access enabled if a sandbox restricts socket bind.
 - **Test naming**: Name tests after the behavior they verify, never after ticket or numbered AC IDs.

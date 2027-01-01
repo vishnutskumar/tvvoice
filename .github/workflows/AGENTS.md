@@ -7,6 +7,8 @@
 
 ## Special Commands & Gotchas
 
+- The Docker CI smoke test checks that the agent setup command is available and the shipped image has no agent binaries.
+
 - **Validate workflows locally**:
   ```bash
   yamlfmt -conf .yamlfmt.yml .github/workflows/

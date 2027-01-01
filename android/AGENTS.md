@@ -11,6 +11,8 @@
 
 ## Special Commands & Gotchas
 
+- Keep vendored asset licenses in `assets/licenses/`. Gradle adds the project's license and notice index to the APK and merges dependency license resources.
+
 - **Build APK**: `JAVA_HOME=<jdk21> ANDROID_HOME=<sdk> TARGET_ABIS="armeabi-v7a" ./build.sh` (outputs `android/voice.apk`; build dir is `../build/android`).
 - **Lint Kotlin**: `ktlint "android/*.kt" "android/*.kts"` (uses `.editorconfig` with `ktlint_function_naming_ignore_when_annotated_with = Composable`).
 - **Android SDK CLI**: Use `android sdk install platforms/android-37.0` (modern replacement for `sdkmanager`).
