@@ -182,7 +182,7 @@ def discover_directories(files: list[str]) -> list[str]:
             if not is_excluded_dir(cur_str):
                 dirs.add(cur_str)
             cur = cur.parent
-    return sorted(dirs, key=lambda d: ("" if d == "." else d))
+    return sorted(dirs, key=lambda d: "" if d == "." else d)
 
 
 def direct_children(rel_dir: str, files: list[str], managed_dirs: set[str]) -> tuple[list[str], list[str]]:
@@ -322,7 +322,7 @@ def select_candidate_clis(which_fn=shutil.which) -> list[tuple[AgentCliSpec, str
     preferred = os.environ.get("TVVOICE_AGENTS_CLI", "").strip().lower()
     ordered = list(CHEAP_AGENT_CLIS)
     if preferred:
-        ordered.sort(key=lambda spec: (0 if spec.id == preferred else 1))
+        ordered.sort(key=lambda spec: 0 if spec.id == preferred else 1)
     resolved_list: list[tuple[AgentCliSpec, str]] = []
     for spec in ordered:
         resolved = which_fn(spec.binary)

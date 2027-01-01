@@ -4,7 +4,7 @@
 
 FROM node:26-slim AS node-runtime
 
-FROM python:3.15-slim AS runtime
+FROM python:3.12-slim AS runtime
 
 ARG TARGETARCH
 # Pre-baked offline Whisper models. Defaults to both GPU (large-v3-turbo) and CPU (small.en) on amd64,
@@ -28,7 +28,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TVVOICE_LANG=en
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssl git android-tools-adb \
+    && apt-get install -y --no-install-recommends ca-certificates openssl git android-tools-adb libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Bundle Node.js 22 + all major subscription agent CLIs inside the image so users can pick
