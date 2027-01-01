@@ -6,7 +6,7 @@
 
 ## Special Commands & Gotchas
 
-- Show the interactive TV IP and agent prompts in the Docker setup GIF. Use example TV and host IPs within the same subnet.
+- Show the interactive TV IP and agent prompts, then host startup after sign-in. Use example TV and host IPs within the same subnet.
 
 - Keep the Docker walkthrough aligned with the README setup script. Show the image pull, host startup, and TV installation and pairing as steps performed by the script.
 - **Zero PII**: Always capture UI screenshots on a clean local emulator using synthetic demo data (`127.0.0.1`, RFC 5737 `192.0.2.x`, emulator `10.0.2.15`) — never from a real home TV containing personal IPs, account names, or Wi-Fi SSIDs.

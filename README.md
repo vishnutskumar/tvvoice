@@ -18,33 +18,64 @@ TV Voice supports ARM devices with Android API 30 or later, including Android TV
 
 ## Quick setup with Docker
 
-Install Docker with Compose v2 on the host. TV Voice supports Linux, macOS, Windows, and Raspberry Pi hosts (`amd64` and `arm64`). [Docker installation guide](https://docs.docker.com/get-docker/)
+Install Docker with Compose v2 on Linux, macOS, Windows, or Raspberry Pi (`amd64` or `arm64`). [Docker installation guide](https://docs.docker.com/get-docker/)
 
-Connect the host and TV to the same network. Enable network ADB on the TV and find its LAN IP in the TV's network settings. Setup prompts for that address.
+> [!IMPORTANT]
+> Put the host and TV on the same network. Enable network ADB on the TV and find its LAN IP in network settings.
 
-**1. Run the setup script.** Downloads the Compose files, auto-enables host GPUs/NPUs (NVIDIA CUDA, `/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) with automatic CPU fallback, pulls the prebuilt multi-arch Docker image and starts the host, and installs + pairs the right TV Voice APK on your TV.
+### 1. Run setup
 
-**macOS, Linux, Raspberry Pi, or WSL:**
+**macOS, Linux, Raspberry Pi, or WSL**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh | sh
+curl -fsSL \
+  https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh \
+  | sh
 ```
 
-**Windows (PowerShell):**
+**Windows PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.ps1 | iex
+$root = "https://raw.githubusercontent.com/vishnutskumar/tvvoice/main"
+irm "$root/scripts/setup.ps1" | iex
 ```
 
-Enter the TV's LAN IP when prompted. For a scripted setup, supply it with `--tv <TV_LAN_IP>` (use `sh -s --` to pass shell options) or set `$env:TVVOICE_TV_IP` in PowerShell.
+### 2. Enter the TV IP and sign in
 
-**2. Sign in to your host agent.** Choose an agent from the setup menu. Press Enter to keep your current agent or use OpenAI Codex on a new host. Setup installs the selected agent and opens its vendor sign-in. Follow the terminal prompts in your browser. To choose Claude Code, pass `--agent claude-code` after `sh -s --`, or set `$env:TVVOICE_AGENT="claude-code"` before running the PowerShell command. Agent tools and credentials are stored in the Docker data volume.
+- **TV LAN IP** — Enter the address when prompted. Press Enter for host-only setup.
+- **Agent** — Pick an agent, or press Enter to keep your current choice. A fresh host defaults to Codex.
+- **Sign-in** — Follow the vendor’s terminal and browser prompts. Setup prepares the agent before starting or replacing the host.
 
-**3. Approve on the TV.** Choose **Allow** when Android asks about debugging. Docker keeps a compatible APK if it is already installed. Otherwise it selects, verifies, and installs the right APK. It then discovers the host and pairs TV Voice in **Local LAN Host** mode. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button. Choose **No** to review these settings later in **Bringup & Status**.
+### 3. Approve on the TV
 
-**4. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent (use **Sign In / Account** if that agent requires an account), and run **Privacy & Wake → Calibrate TV Mic & Room** for hands-free **"Hey TV"** tuning. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing: run `docker compose run --rm tvvoice pair <TV_LAN_IP>` inside the `tvvoice` folder and enter the code displayed on the TV.
+1. Choose **Allow** at the Android debugging prompt. Setup installs and pairs TV Voice.
+2. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant. Choose **No** to manage these later in **Bringup & Status**.
+3. For hands-free **Hey TV**, run **Privacy & Wake → Calibrate TV Mic & Room**.
 
-<img src="assets/setup-host-docker.gif" alt="Setup walkthrough showing the Docker image pull, host startup, agent install and sign-in, and TV Voice installation and pairing on the same LAN" width="820" />
+> [!WARNING]
+> Turn off network ADB and Developer options after setup.
+
+> [!NOTE]
+> **Android 11–12** needs separate Remote v2 pairing for LAN-host D-pad control. From the `tvvoice` folder, run `docker compose run --rm tvvoice pair <TV_LAN_IP>` with your TV’s IP and enter the code shown on the TV.
+
+<img src="assets/setup-host-docker.gif" alt="Setup walkthrough showing the TV IP, Docker image pull, agent selection and sign-in, host startup, and TV pairing on the same LAN" width="820" />
+
+> [!IMPORTANT]
+> Rerun setup to upgrade an existing host. Keep its Docker data volume to retain installed agents, sign-ins, and TV pairings across reboots and container replacements.
+
+<details>
+<summary>Scripted setup and hardware options</summary>
+
+| Option | Shell | PowerShell environment |
+| --- | --- | --- |
+| TV IP | `--tv <TV_LAN_IP>` | `TVVOICE_TV_IP` |
+| Agent | `--agent claude-code` | `TVVOICE_AGENT=claude-code` |
+| Host only | `--skip-tv` | `TVVOICE_SKIP_TV=1` |
+| Force CPU | `--cpu` | `TVVOICE_FORCE_CPU=1` |
+
+Use `sh -s --` to pass flags to the piped shell command. In Windows PowerShell, set these values with `$env:` before running setup. Setup detects available host accelerators and falls back to CPU.
+
+</details>
 
 <details>
 <summary>Find Developer options on your TV</summary>
@@ -57,13 +88,13 @@ Enter the TV's LAN IP when prompted. For a scripted setup, supply it with `--tv 
 <details>
 <summary>Choose or change your host agent</summary>
 
-Setup supports `codex`, `claude-code`, `gemini-cli`, `copilot`, `grok`, `opencode`, and `omp`. From the `tvvoice` folder, install an agent and complete its sign-in to make it the active agent:
+Setup supports `codex`, `claude-code`, `gemini-cli`, `copilot`, `grok`, `opencode`, and `omp`. Run this from the `tvvoice` folder to install, sign in to, and select an agent:
 
 ```sh
 docker compose run --rm tvvoice setup-agent claude-code
 ```
 
-Use `install-agent` in place of `setup-agent` to add another agent for later selection in **AI & Host**.
+Omit the agent ID to reopen the picker. Use `install-agent` to add an agent for later selection in **AI & Host → Host Agent Tool**.
 
 </details>
 

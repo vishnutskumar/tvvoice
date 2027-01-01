@@ -16,6 +16,7 @@ wake/
 data/
 server/.tvvoice_data/
 server/host_config.json
+server/host_config.lock
 server/remote_pairings/
 server/lan/certs/
 server/lan/token*

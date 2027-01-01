@@ -18,7 +18,8 @@ import shutil
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -344,8 +345,33 @@ def is_tool_installed(spec: OrchestratorSpec) -> bool:
     return shutil.which(bin_name) is not None
 
 
+@contextmanager
+def _host_config_file_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock inode stable when the JSON file is atomically replaced.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 class HostConfigStore:
-    """Thread-safe persistent store for live TV-editable host agent & subscription settings."""
+    """Persistent host configuration shared by the TV API and setup containers."""
 
     def __init__(self, path: Path | None = None) -> None:
         self._explicit_path = path
@@ -371,7 +397,10 @@ class HostConfigStore:
                 return {}
 
     def resolve_config(self) -> OrchestratorConfig:
-        saved = self.load_overrides()
+        return self._resolve_overrides(self.load_overrides())
+
+    @staticmethod
+    def _resolve_overrides(saved: dict[str, str]) -> OrchestratorConfig:
         name = saved.get("orchestrator") or None
         model = saved.get("model") or None
         effort = saved.get("reasoning_effort") or None
@@ -393,9 +422,18 @@ class HostConfigStore:
         asr_model: str | None = None,
         asr_device: str | None = None,
         verify_runtime: bool = False,
+        expected_selection: tuple[str, str] | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> OrchestratorConfig:
-        with self._lock:
+        path = self._path()
+        with self._lock, _host_config_file_lock(path):
             current = self._load_unlocked()
+            if expected_selection is not None:
+                config = self._resolve_overrides(current)
+                if (config.name, config.subscription_profile) != expected_selection:
+                    raise ValueError(
+                        "The host agent or profile changed during sign-in. Run setup again to select it."
+                    )
             prev_orch = current.get("orchestrator") or os.environ.get("TVVOICE_ORCHESTRATOR", "codex")
             target_orch = normalize_orchestrator_name(orchestrator if orchestrator is not None else prev_orch)
             spec = SPEC_BY_ID[target_orch]
@@ -443,16 +481,16 @@ class HostConfigStore:
                 self.validate_asr_update(asr_device=asr_device, verify_runtime=verify_runtime)
                 current["asr_device"] = asr_device.strip().lower()
 
-            p = self._path()
-            p.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=p.parent, delete=False
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
             ) as handle:
                 tmp = Path(handle.name)
                 try:
                     json.dump(current, handle, indent=2, sort_keys=True)
                     handle.close()
-                    tmp.replace(p)
+                    if before_commit is not None:
+                        before_commit()
+                    tmp.replace(path)
                 finally:
                     tmp.unlink(missing_ok=True)
         return self.resolve_config()

@@ -92,31 +92,31 @@ try {
         if (-not (Test-Path ".\Dockerfile")) {
             throw "-Build requires a full git clone of TV Voice (Dockerfile not found)."
         }
-        Write-Host "Building and starting TV Voice host..."
-        & docker @ComposeArgs up -d --build
-        if ($LASTEXITCODE -ne 0) { throw "docker compose up --build failed (exit $LASTEXITCODE)" }
+        Write-Host "Building the TV Voice host image..."
+        & docker @ComposeArgs build
+        if ($LASTEXITCODE -ne 0) { throw "docker compose build failed (exit $LASTEXITCODE)" }
     } else {
         Write-Host "Pulling multi-arch TV Voice host image..."
         & docker @ComposeArgs pull
         if ($LASTEXITCODE -ne 0) { throw "docker compose pull failed (exit $LASTEXITCODE)" }
-        Write-Host "Starting TV Voice host..."
-        & docker @ComposeArgs up -d
-        if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)" }
     }
 
-    & docker compose exec -T tvvoice test -f /app/server/agent_setup.py
-    if ($LASTEXITCODE -eq 0) {
-        $AgentArgs = @("tvvoice", "setup-agent")
+    # Provision the candidate image without replacing any running host.
+    $AgentBootstrap = 'test -f /app/server/agent_setup.py || exit 42; exec python3 /app/server/agent_setup.py setup-agent'
+    $AgentArgs = @("--no-deps", "--env", "TVVOICE_AGENT=$Agent", "--entrypoint", "sh", "tvvoice", "-c", $AgentBootstrap, "agent-setup")
+    & docker compose run --rm @AgentArgs
+    if ($LASTEXITCODE -eq 42) {
         if (-not [string]::IsNullOrWhiteSpace($Agent)) {
-            $AgentArgs += @("--", $Agent)
+            throw "Agent selection requires a newer TV Voice host image. Update it or build from source."
         }
-        & docker compose run --rm @AgentArgs
-        if ($LASTEXITCODE -ne 0) { throw "Agent setup failed (exit $LASTEXITCODE)." }
-    } elseif (-not [string]::IsNullOrWhiteSpace($Agent)) {
-        throw "Agent selection requires a newer TV Voice host image. Update the image or build it from source."
-    } else {
         Write-Host "This host image predates guided agent setup. Sign in under AI & Host on the TV."
+    } elseif ($LASTEXITCODE -ne 0) {
+        throw "Agent setup failed (exit $LASTEXITCODE). TV Voice did not replace the running host."
     }
+
+    Write-Host "Starting TV Voice host..."
+    & docker @ComposeArgs up -d --no-build
+    if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)" }
 
     if (-not [string]::IsNullOrWhiteSpace($TvIp)) {
         Write-Host "Installing and pairing TV Voice on $TvIp..."

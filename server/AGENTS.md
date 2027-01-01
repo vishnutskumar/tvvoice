@@ -12,6 +12,7 @@
 
 ## Special Commands & Gotchas
 
+- **Host config writes**: Setup and the TV API share a volume. Keep the file lock around read-modify-replace and check the agent and profile before activation.
 - **Run all tests**: `cd server && uv run --with numpy --with pytest pytest -q tests/`
 - **Lint & format**: `ruff check server/ && ruff format --check server/`
 - **Invariants**: Keep Python 3.9+ compatibility (`from __future__ import annotations`). Never introduce ADB fallbacks in `dpad.py`/`remote_v2.py`. Never retry `enter`/`DPAD_CENTER` after `Delivery.UNKNOWN`. Never commit `remote_pairings/`, `lan/certs/`, `host_config.json`, or real tokens.
