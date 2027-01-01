@@ -20,7 +20,7 @@ TV Voice supports ARM devices with Android API 30 or later, including Android TV
 
 Connect your TV and Docker host to the same network. Docker runs on Linux, macOS, Windows, and Raspberry Pi (`amd64` and `arm64`). Enable network ADB on your TV and note its LAN IP (`<TV_LAN_IP>`) from TV Network settings.
 
-**1. Run the setup script.** Downloads the Compose files, auto-enables host GPUs/NPUs (NVIDIA CUDA, `/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) with automatic CPU fallback, starts the prebuilt multi-arch Docker host, and installs + pairs the right TV Voice APK on your TV.
+**1. Run the setup script.** Downloads the Compose files, auto-enables host GPUs/NPUs (NVIDIA CUDA, `/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) with automatic CPU fallback, pulls the prebuilt multi-arch Docker image and starts the host, and installs + pairs the right TV Voice APK on your TV.
 
 **macOS, Linux, Raspberry Pi, or WSL:**
 
@@ -40,7 +40,7 @@ $env:TVVOICE_TV_IP="<TV_LAN_IP>"; irm https://raw.githubusercontent.com/vishnuts
 
 **3. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent (use **Sign In / Account** if that agent requires an account), and run **Privacy & Wake → Calibrate TV Mic & Room** for hands-free **"Hey TV"** tuning. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing: run `docker compose run --rm tvvoice pair <TV_LAN_IP>` inside the `tvvoice` folder and enter the code displayed on the TV.
 
-<img src="assets/setup-host-docker.gif" alt="Docker setup from host startup through TV installation, ADB approval, automatic pairing, and permission and default assistant consent" width="820" />
+<img src="assets/setup-host-docker.gif" alt="One-command setup walkthrough showing the Docker image download, host startup, ADB approval, TV Voice installation and pairing, and TV permissions" width="820" />
 
 <details>
 <summary>Find Developer options on your TV</summary>
