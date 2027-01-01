@@ -35,6 +35,16 @@ internal object MicCalibrationManager {
         val micSensitivityDb: Float?
     )
 
+    data class Progress(
+        val stepIndex: Int,
+        val title: String,
+        val detail: String,
+        val statusBadge: String,
+        val voiceDetected: Boolean = false,
+        val progressFraction: Float = 0f,
+        val micLevelFraction: Float? = null
+    )
+
     data class CalibrationResult(
         val config: MicCalibrationConfig,
         val summaryLine: String,
@@ -52,10 +62,7 @@ internal object MicCalibrationManager {
      * Runs the full 2-step room + couch-distance calibration safely under [MicCoordinator]
      * so [WakeService] releases the microphone cleanly before probing and resumes afterward.
      */
-    fun runGuidedCalibration(
-        context: Context,
-        onProgress: (stepTitle: String, stepDetail: String) -> Unit
-    ): CalibrationResult {
+    fun runGuidedCalibration(context: Context, onProgress: (Progress) -> Unit): CalibrationResult {
         val appCtx = context.applicationContext
         val tok = MicCoordinator.acquireVoiceSession()
         try {
@@ -64,41 +71,66 @@ internal object MicCalibrationManager {
             }
 
             onProgress(
-                "Step 1 of 2 · Measuring room & TV mic",
-                "Keep the room quiet for 3 seconds while TV Voice probes Android Audio HAL sources and stereo channels…"
+                Progress(
+                    stepIndex = 1,
+                    title = "Step 1 of 2 · Measuring room & TV mic",
+                    detail = "Keep the room quiet while TV Voice probes Android Audio HAL sources and stereo channels…",
+                    statusBadge = "Probing HAL…",
+                    progressFraction = 0.05f
+                )
             )
-            val probe = probeRoomAndHardware(appCtx)
+            val probe = probeRoomAndHardware(appCtx, onProgress)
 
             onProgress(
-                "Step 2 of 2 · Say \"Hey TV\" twice",
-                "Speak naturally from your couch (normal voice) over the next 4 seconds…"
+                Progress(
+                    stepIndex = 2,
+                    title = "Step 2 of 2 · Say \"Hey TV, open YouTube\"",
+                    detail = "Speak naturally from your couch when the live microphone meter appears…",
+                    statusBadge = "Get ready…",
+                    progressFraction = 0.0f,
+                    micLevelFraction = 0.02f
+                )
             )
-            val voiceStats = measureCouchVoice(appCtx, probe.winningSource, probe.channelMode)
+            android.os.SystemClock.sleep(650L)
+
+            val voiceStats =
+                measureCouchVoice(appCtx, probe.winningSource, probe.channelMode, probe.roomNoiseRms, onProgress)
 
             val noiseRms = maxOf(0.2, minOf(probe.roomNoiseRms, voiceStats.floorRms))
-            val speechRms = maxOf(voiceStats.peakActiveRms, noiseRms)
+            val speechRms = maxOf(voiceStats.activeSpeechRms, noiseRms)
             val snrDb = 20.0 * log10(maxOf(speechRms, 0.2) / maxOf(noiseRms, 0.2))
 
             val recommendedTrimDb = when {
-                speechRms < 2.5 -> 12
-                speechRms < 6.0 -> 6
+                !voiceStats.voiceDetected -> 0
+                speechRms < 3.0 -> 12
+                speechRms < 12.0 -> 6
                 speechRms > 300.0 -> -6
                 else -> 0
             }
             val recommendedSensitivity = when {
-                speechRms < 8.0 || snrDb < 12.0 -> WakeSensitivity.SENSITIVE
+                !voiceStats.voiceDetected -> WakeSensitivity.BALANCED
+                speechRms < 10.0 || snrDb < 14.0 -> WakeSensitivity.SENSITIVE
                 else -> WakeSensitivity.BALANCED
             }
 
             val existing = VoiceSettingsStore(appCtx).loadMicCalibration()
-            val summary = String.format(
-                Locale.US,
-                "%s · %s · %+d dB · SNR %.0f dB",
-                probe.winningSource.displayName,
-                channelLabel(probe.channelMode),
-                recommendedTrimDb,
-                snrDb
-            )
+            val summary = if (voiceStats.voiceDetected) {
+                String.format(
+                    Locale.US,
+                    "%s · %s · %+d dB · SNR %.0f dB",
+                    probe.winningSource.displayName,
+                    channelLabel(probe.channelMode),
+                    recommendedTrimDb,
+                    snrDb
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "%s · %s · No speech heard (kept defaults)",
+                    probe.winningSource.displayName,
+                    channelLabel(probe.channelMode)
+                )
+            }
             val updated = existing.copy(
                 audioSourceId = MicCaptureSource.AUTO.id,
                 calibratedSourceId = probe.winningSource.id,
@@ -120,15 +152,25 @@ internal object MicCalibrationManager {
             val details = buildList {
                 add("Capture Source: ${probe.winningSource.displayName} ($fxLabel)")
                 add("Stereo Channel: ${channelLabel(probe.channelMode)}")
-                add(
-                    String.format(
-                        Locale.US,
-                        "Room Floor RMS: %.2f  ·  Voice Peak RMS: %.1f (SNR %.1f dB)",
-                        noiseRms,
-                        speechRms,
-                        snrDb
+                if (voiceStats.voiceDetected) {
+                    add(
+                        String.format(
+                            Locale.US,
+                            "Room Floor RMS: %.2f  ·  Couch Voice RMS: %.1f (SNR %.1f dB)",
+                            noiseRms,
+                            speechRms,
+                            snrDb
+                        )
                     )
-                )
+                } else {
+                    add(
+                        String.format(
+                            Locale.US,
+                            "Room Floor RMS: %.2f  ·  No couch speech detected (re-run & speak clearly)",
+                            noiseRms
+                        )
+                    )
+                }
                 probe.micSensitivityDb?.let { sens ->
                     if (sens != android.media.MicrophoneInfo.SENSITIVITY_UNKNOWN) {
                         add(String.format(Locale.US, "Android MicrophoneInfo Sensitivity: %.1f dBFS", sens))
@@ -150,7 +192,7 @@ internal object MicCalibrationManager {
         }
     }
 
-    private fun probeRoomAndHardware(context: Context): ProbeSummary {
+    private fun probeRoomAndHardware(context: Context, onProgress: (Progress) -> Unit): ProbeSummary {
         val am = context.getSystemService(AudioManager::class.java)
         val builtIn = am?.getDevices(AudioManager.GET_DEVICES_INPUTS)
             ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
@@ -173,7 +215,16 @@ internal object MicCalibrationManager {
         var bestScore = Double.NEGATIVE_INFINITY
         var micSensitivity: Float? = null
 
-        for (src in candidates) {
+        for ((idx, src) in candidates.withIndex()) {
+            onProgress(
+                Progress(
+                    stepIndex = 1,
+                    title = "Step 1 of 2 · Measuring room & TV mic",
+                    detail = "Keep the room quiet while testing ${src.displayName} (${idx + 1}/${candidates.size})…",
+                    statusBadge = "Probing ${idx + 1}/${candidates.size}",
+                    progressFraction = (idx.toFloat() + 0.35f) / candidates.size.toFloat()
+                )
+            )
             val result = sampleSourceQuiet(src, builtIn) ?: continue
             if (micSensitivity == null && result.micSensitivity != null) {
                 micSensitivity = result.micSensitivity
@@ -310,12 +361,14 @@ internal object MicCalibrationManager {
         }
     }
 
-    private data class VoiceMeasure(val floorRms: Double, val peakActiveRms: Double)
+    private data class VoiceMeasure(val floorRms: Double, val activeSpeechRms: Double, val voiceDetected: Boolean)
 
     private fun measureCouchVoice(
         context: Context,
         source: MicCaptureSource,
-        channelMode: FloatDecimator.ChannelMode
+        channelMode: FloatDecimator.ChannelMode,
+        roomNoiseRms: Double,
+        onProgress: (Progress) -> Unit
     ): VoiceMeasure {
         val am = context.getSystemService(AudioManager::class.java)
         val builtIn = am?.getDevices(AudioManager.GET_DEVICES_INPUTS)
@@ -347,7 +400,7 @@ internal object MicCalibrationManager {
         )
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             rec.release()
-            return VoiceMeasure(1.0, 6.0)
+            return VoiceMeasure(1.0, 6.0, false)
         }
         try {
             if (builtIn != null) rec.setPreferredDevice(builtIn)
@@ -357,9 +410,14 @@ internal object MicCalibrationManager {
             val pcm16 = ByteArray(3200)
             val decimator = FloatDecimator()
             val frontend = AudioFrontend(builtIn = true)
-            val rmsSamples = ArrayList<Double>(42)
-            // Capture 4.2 seconds (42 × 100 ms)
-            for (block in 0 until 42) {
+            val totalBlocks = 50 // 5.0 seconds (50 × 100 ms)
+            val rmsSamples = ArrayList<Double>(totalBlocks)
+            val activeSamples = ArrayList<Double>(totalBlocks)
+            var runningFloor = maxOf(0.25, roomNoiseRms)
+            var speechFrameStreak = 0
+            var voiceDetected = false
+
+            for (block in 0 until totalBlocks) {
                 val rawRms = if (useFloat && rec.audioFormat == AudioFormat.ENCODING_PCM_FLOAT) {
                     val n = rec.read(floatBuf, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
                     if (n <= 0) break
@@ -371,13 +429,56 @@ internal object MicCalibrationManager {
                     if (n <= 0) break
                     frontend.process(pcm16, 0, n)
                 }
-                if (block >= 2 && rawRms > 0.01) rmsSamples.add(rawRms)
+                if (block >= 2 && rawRms > 0.01) {
+                    rmsSamples.add(rawRms)
+                    if (rawRms < runningFloor) {
+                        runningFloor = 0.7 * runningFloor + 0.3 * rawRms
+                    }
+                    val speechThresh = maxOf(runningFloor * 2.2, 1.8)
+                    if (rawRms >= speechThresh) {
+                        activeSamples.add(rawRms)
+                        speechFrameStreak++
+                        if (speechFrameStreak >= 3) voiceDetected = true
+                    } else {
+                        speechFrameStreak = 0
+                    }
+                }
+                val ratioDb = 20.0 * log10(maxOf(rawRms, 0.05) / maxOf(runningFloor, 0.25))
+                val meter = (ratioDb / 28.0).toFloat().coerceIn(0.03f, 1.0f)
+                val secsLeft = ((totalBlocks - block + 9) / 10).coerceAtLeast(1)
+                val badge = if (voiceDetected) {
+                    "Voice detected · ${secsLeft}s left"
+                } else {
+                    "Listening · ${secsLeft}s left"
+                }
+                val detail = if (voiceDetected) {
+                    "Hearing you clearly! Finish saying \"Hey TV, open YouTube\"…"
+                } else {
+                    "Speak now from your couch: say \"Hey TV, open YouTube\" at your normal volume."
+                }
+                onProgress(
+                    Progress(
+                        stepIndex = 2,
+                        title = "Step 2 of 2 · Say \"Hey TV, open YouTube\"",
+                        detail = detail,
+                        statusBadge = badge,
+                        voiceDetected = voiceDetected,
+                        progressFraction = (block + 1).toFloat() / totalBlocks.toFloat(),
+                        micLevelFraction = meter
+                    )
+                )
             }
-            if (rmsSamples.isEmpty()) return VoiceMeasure(1.0, 6.0)
+            if (rmsSamples.isEmpty()) return VoiceMeasure(1.0, 6.0, false)
             rmsSamples.sort()
             val floor = rmsSamples[(rmsSamples.size * 0.20).toInt().coerceIn(0, rmsSamples.lastIndex)]
-            val peakActive = rmsSamples[(rmsSamples.size * 0.90).toInt().coerceIn(0, rmsSamples.lastIndex)]
-            return VoiceMeasure(floor, peakActive)
+            val speech = if (activeSamples.size >= 3) {
+                activeSamples.sort()
+                // Use 75th percentile of active speech blocks (robust against single pop/click)
+                activeSamples[(activeSamples.size * 0.75).toInt().coerceIn(0, activeSamples.lastIndex)]
+            } else {
+                rmsSamples[(rmsSamples.size * 0.90).toInt().coerceIn(0, rmsSamples.lastIndex)]
+            }
+            return VoiceMeasure(floor, speech, voiceDetected)
         } finally {
             runCatching { rec.stop() }
             runCatching { rec.release() }

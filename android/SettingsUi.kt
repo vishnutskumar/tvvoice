@@ -143,6 +143,10 @@ internal sealed interface SettingsDialogState {
         val title: String,
         val detail: String,
         val running: Boolean,
+        val statusBadge: String = "",
+        val voiceDetected: Boolean = false,
+        val progressFraction: Float = 0f,
+        val micLevelFraction: Float? = null,
         val results: List<String> = emptyList()
     ) : SettingsDialogState
 }
@@ -1776,23 +1780,93 @@ private fun SettingsDialogHost(
             AlertDialog(
                 visible = true,
                 onDismissRequest = { if (!dialog.running) onDismiss() },
-                modifier = Modifier.widthIn(min = 480.dp, max = 660.dp),
+                modifier = Modifier.widthIn(min = 500.dp, max = 680.dp),
                 paneTitle = dialog.title
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text(
-                        text = dialog.title,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Theme[colors][onPanelColor]
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = dialog.title,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Theme[colors][onPanelColor],
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (dialog.statusBadge.isNotBlank()) {
+                            Spacer(Modifier.width(12.dp))
+                            val ok = !dialog.running || dialog.voiceDetected
+                            StatusPill(
+                                label = dialog.statusBadge,
+                                bg = if (ok) AccentEmeraldBg else AccentAmberBg,
+                                fg = if (ok) AccentEmeraldFg else AccentAmberFg
+                            )
+                        }
+                    }
                     Text(
                         text = dialog.detail,
                         fontSize = 14.sp,
                         color = if (dialog.running) Theme[colors][onPanelColor] else AccentEmeraldFg
                     )
                     if (dialog.running) {
-                        IndeterminateProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        dialog.micLevelFraction?.let { level ->
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "LIVE MICROPHONE LEVEL",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Theme[colors][mutedColor]
+                                    )
+                                    Text(
+                                        text = if (dialog.voiceDetected) "Voice heard" else "Waiting for speech…",
+                                        fontSize = 11.5.sp,
+                                        color = if (dialog.voiceDetected) AccentEmeraldFg else AccentAmberFg
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(14.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Theme[colors][backgroundColor])
+                                        .border(1.dp, Theme[colors][borderColor], RoundedCornerShape(999.dp))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(level.coerceIn(0.03f, 1.0f))
+                                            .height(14.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (dialog.voiceDetected) AccentEmeraldFg else AccentAmberFg)
+                                    )
+                                }
+                            }
+                        }
+                        if (dialog.progressFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Theme[colors][backgroundColor])
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(dialog.progressFraction.coerceIn(0.03f, 1.0f))
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Theme[colors][onPanelColor])
+                                )
+                            }
+                        } else {
+                            IndeterminateProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                     }
                     if (dialog.results.isNotEmpty()) {
                         Column(

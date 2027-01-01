@@ -754,18 +754,23 @@ class SettingsActivity : ComponentActivity() {
             SettingsDialogState.Calibration(
                 title = "Calibrating TV Microphone",
                 detail = "Preparing Android Audio HAL probe…",
-                running = true
+                running = true,
+                statusBadge = "Starting"
             )
         )
         netExecutor.execute {
             try {
-                val res = MicCalibrationManager.runGuidedCalibration(this) { stepTitle, stepDetail ->
+                val res = MicCalibrationManager.runGuidedCalibration(this) { prog ->
                     runOnUiThread {
                         uiState = uiState.copy(
                             dialog = SettingsDialogState.Calibration(
-                                title = stepTitle,
-                                detail = stepDetail,
-                                running = true
+                                title = prog.title,
+                                detail = prog.detail,
+                                running = true,
+                                statusBadge = prog.statusBadge,
+                                voiceDetected = prog.voiceDetected,
+                                progressFraction = prog.progressFraction,
+                                micLevelFraction = prog.micLevelFraction
                             )
                         )
                     }
@@ -777,6 +782,8 @@ class SettingsActivity : ComponentActivity() {
                             title = "Calibration Complete",
                             detail = "Applied optimal microphone settings for your TV and room.",
                             running = false,
+                            statusBadge = "Saved",
+                            voiceDetected = true,
                             results = res.detailLines
                         )
                     )
@@ -787,7 +794,8 @@ class SettingsActivity : ComponentActivity() {
                         dialog = SettingsDialogState.Calibration(
                             title = "Calibration Failed",
                             detail = err.message ?: "Could not access built-in TV microphone.",
-                            running = false
+                            running = false,
+                            statusBadge = "Error"
                         )
                     )
                 }
