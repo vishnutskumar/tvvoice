@@ -210,32 +210,41 @@ if [ "$BUILD_LOCAL" = "1" ]; then
         echo "Error: --build requires a full git clone of TV Voice (Dockerfile not found)." >&2
         exit 1
     fi
-    echo "Building and starting TV Voice host..."
-    run_host_compose up -d --build
+    echo "Building the TV Voice host image..."
+    run_host_compose build
 else
     echo "Pulling multi-arch TV Voice host image..."
     run_host_compose pull
-    echo "Starting TV Voice host..."
-    run_host_compose up -d
 fi
 
-if docker compose exec -T tvvoice test -f /app/server/agent_setup.py; then
-    # A downloaded script reads stdin from the pipe. Hand sign-in the user's terminal.
-    set -- tvvoice setup-agent
-    if [ -n "$AGENT" ]; then
-        set -- "$@" -- "$AGENT"
-    fi
-    if ( : </dev/tty ) 2>/dev/null; then
-        docker compose run --rm "$@" </dev/tty
-    else
-        docker compose run --rm -T "$@"
-    fi
-elif [ -n "$AGENT" ]; then
-    echo "Agent selection requires a newer TV Voice host image. Update the image or build it from source." >&2
-    exit 1
+# Probe and provision using the candidate image. Leave a running host in place during sign-in.
+set -- --no-deps --env "TVVOICE_AGENT=$AGENT" --entrypoint sh tvvoice -c '
+    test -f /app/server/agent_setup.py || exit 42
+    exec python3 /app/server/agent_setup.py setup-agent
+' agent-setup
+agent_status=0
+if ( : </dev/tty ) 2>/dev/null; then
+    docker compose run --rm "$@" </dev/tty || agent_status=$?
 else
-    echo "This host image predates guided agent setup. Sign in under AI & Host on the TV."
+    docker compose run --rm -T "$@" || agent_status=$?
 fi
+case "$agent_status" in
+    0) ;;
+    42)
+        if [ -n "$AGENT" ]; then
+            echo "Agent selection requires a newer TV Voice host image. Update it or build from source." >&2
+            exit 1
+        fi
+        echo "This host image predates guided agent setup. Sign in under AI & Host on the TV."
+        ;;
+    *)
+        echo "Agent setup failed. TV Voice did not replace the running host." >&2
+        exit "$agent_status"
+        ;;
+esac
+
+echo "Starting TV Voice host..."
+run_host_compose up -d --no-build
 
 if [ -n "$TV_IP" ]; then
     echo "Installing and pairing TV Voice on ${TV_IP}..."

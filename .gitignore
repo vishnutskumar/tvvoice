@@ -44,6 +44,7 @@ server/lan/certs/
 server/lan/token*
 server/.tvvoice_data/
 server/host_config.json
+server/host_config.lock
 /data/
 .env
 .env.*

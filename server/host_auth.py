@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -144,31 +145,90 @@ def save_profile_api_key(orchestrator_id: str, profile: str, api_key: str) -> st
     return env_name
 
 
-def is_profile_signed_in(orchestrator_id: str, profile: str = "default") -> bool:
-    """Check whether auth credentials or an API key exist for the given tool + profile."""
+def profile_has_api_key(orchestrator_id: str, profile: str = "default") -> bool:
     norm = normalize_orchestrator_name(orchestrator_id)
-    clean_profile = (profile or "default").strip() or "default"
-    pdir = profile_dir(norm, clean_profile)
     env_key = TOOL_API_KEY_ENV.get(norm, "")
-    if clean_profile == "default" and env_key and os.environ.get(env_key, "").strip():
+    return bool(
+        (profile == "default" and env_key and os.environ.get(env_key, "").strip())
+        or load_profile_dotenv(norm, profile)
+    )
+
+
+def profile_auth_env(orchestrator_id: str, profile: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if profile != "default":
+        for key in set(TOOL_API_KEY_ENV.values()):
+            env.pop(key, None)
+    env.update(resolve_profile_env(orchestrator_id, profile))
+    return env
+
+
+def _read_auth_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _has_token(value: object, *keys: str) -> bool:
+    return isinstance(value, dict) and any(
+        isinstance(value.get(key), str) and value[key].strip() for key in keys
+    )
+
+
+def is_profile_signed_in(orchestrator_id: str, profile: str = "default") -> bool:
+    """Report local credential evidence without making a billable provider request."""
+    norm = normalize_orchestrator_name(orchestrator_id)
+    profile = (profile or "default").strip() or "default"
+    if profile_has_api_key(norm, profile):
         return True
-    if load_profile_dotenv(norm, clean_profile):
-        return True
-    if not pdir.is_dir():
-        return False
-    for name in (
-        "auth.json",
-        "credentials.json",
-        ".credentials.json",
-        "oauth_creds.json",
-        ".gemini/oauth_creds.json",
-        "opencode/auth.json",
-        "hosts.yml",
-        "config.json",
-    ):
-        if (pdir / name).is_file():
-            return True
-    return False
+    pdir = profile_dir(norm, profile)
+
+    if norm == "codex":
+        auth = _read_auth_json(pdir / "auth.json")
+        return _has_token(auth, "OPENAI_API_KEY") or _has_token(
+            auth.get("tokens"), "access_token", "refresh_token"
+        )
+    if norm == "claude-code":
+        auth = _read_auth_json(pdir / ".credentials.json")
+        return _has_token(auth.get("claudeAiOauth"), "accessToken", "refreshToken")
+    if norm == "copilot":
+        tokens = _read_auth_json(pdir / "config.json").get("copilot_tokens")
+        return isinstance(tokens, dict) and any(
+            isinstance(token, str) and token.strip() for token in tokens.values()
+        )
+    if norm == "gemini-cli":
+        return any(
+            _has_token(_read_auth_json(pdir / name), "access_token", "refresh_token")
+            for name in (".gemini/oauth_creds.json", "oauth_creds.json")
+        )
+    if norm == "opencode":
+        return any(
+            _has_token(entry, "access", "refresh", "key")
+            for entry in _read_auth_json(pdir / "opencode/auth.json").values()
+        )
+    if norm == "omp":
+        try:
+            with contextlib.closing(
+                sqlite3.connect((pdir / "agent.db").resolve().as_uri() + "?mode=ro", uri=True)
+            ) as db:
+                return (
+                    db.execute(
+                        "SELECT 1 FROM auth_credentials WHERE disabled_cause IS NULL OR disabled_cause = '' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+        except sqlite3.Error:
+            return False
+    return _has_token(
+        _read_auth_json(pdir / "auth.json"),
+        "access_token",
+        "refresh_token",
+        "accessToken",
+        "refreshToken",
+        "token",
+    )
 
 
 @dataclass
@@ -253,11 +313,7 @@ class HostAuthManager:
 
         pdir = profile_dir(norm, clean_profile)
         pdir.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        if clean_profile != "default":
-            for env_key in set(TOOL_API_KEY_ENV.values()):
-                env.pop(env_key, None)
-        env.update(resolve_profile_env(norm, clean_profile))
+        env = profile_auth_env(norm, clean_profile)
         env["NO_COLOR"] = "1"
         env["BROWSER"] = "true"
 

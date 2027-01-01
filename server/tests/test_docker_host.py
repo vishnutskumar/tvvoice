@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ from lan import relay  # noqa: E402
 import docker_entrypoint  # noqa: E402
 import host_auth  # noqa: E402
 import remote_v2  # noqa: E402
+from orchestrators import HostConfigStore  # noqa: E402
 
 
 @unittest.skipIf(os.name == "nt", "The Docker host installer runs in a Linux container.")
@@ -41,41 +43,95 @@ class ContainerAgentSetupTests(unittest.TestCase):
             self.assertEqual(sign_in.call_args.args[0].id, "claude-code")
             self.assertFalse((Path(tmp) / "host_config.json").exists())
 
-    def test_setup_installs_selected_agent_signs_in_and_reuses_volume(self) -> None:
-        commands = []
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.installs: list[str] = []
+        self.sign_ins: list[str] = []
+        self.after_login = lambda: None
+        self.login_saves_credentials = True
+        env = {**os.environ, "TVVOICE_DATA_DIR": tmp.name, "TVVOICE_ORCHESTRATOR": "codex"}
+        for key in (*host_auth.TOOL_API_KEY_ENV.values(), "TVVOICE_SUBSCRIPTION_PROFILE", "TVVOICE_AGENT"):
+            env.pop(key, None)
+        env_patch = mock.patch.dict(os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
-        def fake_npm(args, **kwargs):
-            commands.append(args)
-            self.assertEqual(args[0], "npm")
+    @staticmethod
+    def auth_file(binary, env):
+        profile = Path(env["CLAUDE_CONFIG_DIR" if binary == "claude" else "CODEX_HOME"])
+        return profile / (".credentials.json" if binary == "claude" else "auth.json")
+
+    def fake_run(self, args, **kwargs):
+        if args[0] == "npm":
             self.assertEqual(len([part for part in args if part.startswith("@")]), 1)
-            self.assertTrue(args[-1].startswith("@anthropic-ai/claude-code@"))
-            binary = Path(args[args.index("--prefix") + 1]) / "bin" / "claude"
-            binary.parent.mkdir(parents=True)
-            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            binary.chmod(0o755)
+            binary = "claude" if args[-1].startswith("@anthropic-ai/claude-code@") else "codex"
+            self.installs.append(binary)
+            executable = Path(args[args.index("--prefix") + 1]) / "bin" / binary
+            executable.parent.mkdir(parents=True)
+            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            executable.chmod(0o755)
+            return subprocess.CompletedProcess(args, 0)
+        self.assertEqual(args[-1], "status")
+        marker = self.auth_file(args[0], kwargs["env"])
+        return subprocess.CompletedProcess(args, 0 if marker.is_file() else 1)
 
-        def fake_login(args, *, env):
-            self.assertEqual(args, ["claude", "auth", "login"])
-            self.assertIsNotNone(shutil.which("claude", path=env["PATH"]))
-            profile = Path(env["CLAUDE_CONFIG_DIR"])
-            (profile / ".credentials.json").write_text("{}", encoding="utf-8")
-            return 0
+    def fake_login(self, args, *, env):
+        binary = args[0]
+        self.sign_ins.append(binary)
+        self.assertIsNotNone(shutil.which(binary, path=env["PATH"]))
+        self.after_login()
+        if self.login_saves_credentials:
+            auth = self.auth_file(binary, env)
+            payload = (
+                {"claudeAiOauth": {"accessToken": "fixture"}}
+                if binary == "claude"
+                else {"tokens": {"access_token": "fixture"}}
+            )
+            auth.write_text(json.dumps(payload), encoding="utf-8")
+        return 0
 
+    def run_setup(self, *args):
         with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.dict(os.environ, {"TVVOICE_DATA_DIR": tmp, "TVVOICE_ORCHESTRATOR": "codex"}),
-            mock.patch("agent_setup.subprocess.run", side_effect=fake_npm),
-            mock.patch("agent_setup.subprocess.call", side_effect=fake_login) as login,
+            mock.patch("agent_setup.subprocess.run", side_effect=self.fake_run),
+            mock.patch("agent_setup.subprocess.call", side_effect=self.fake_login),
         ):
-            os.environ.pop("ANTHROPIC_API_KEY", None)
-            args = ["docker_entrypoint.py", "setup-agent", "claude-code"]
-            self.assertEqual(docker_entrypoint.main(args), 0)
-            config = json.loads((Path(tmp) / "host_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(config["orchestrator"], "claude-code")
-            self.assertTrue((Path(tmp) / "agents" / "bin" / "claude").is_symlink())
-            self.assertEqual(docker_entrypoint.main(["docker_entrypoint.py", "setup-agent"]), 0)
-            self.assertEqual(len(commands), 1)
-            login.assert_called_once()
+            return docker_entrypoint.main(["docker_entrypoint.py", "setup-agent", *args])
+
+    def test_setup_installs_selected_agent_signs_in_and_reuses_volume(self) -> None:
+        self.assertEqual(self.run_setup("claude-code"), 0)
+        self.assertEqual(HostConfigStore().resolve_config().name, "claude-code")
+        self.assertTrue((self.data / "agents/bin/claude").is_symlink())
+        self.assertEqual(self.run_setup(), 0)
+        self.assertEqual(self.installs, ["claude"])
+        self.assertEqual(self.sign_ins, ["claude"])
+
+    def test_setup_requires_credentials_and_keeps_existing_agent_if_login_is_incomplete(self) -> None:
+        preferences = self.data / "auth/claude/config.json"
+        preferences.parent.mkdir(parents=True)
+        preferences.write_text('{"theme":"dark"}', encoding="utf-8")
+        self.login_saves_credentials = False
+        self.assertEqual(self.run_setup("claude-code"), 1)
+        self.assertEqual(self.sign_ins, ["claude"])
+        self.assertEqual(HostConfigStore().resolve_config().name, "codex")
+        self.assertFalse((self.data / "agents/bin/claude").exists())
+
+    def test_setup_keeps_a_newer_profile_selection_when_login_was_for_the_old_profile(self) -> None:
+        store = HostConfigStore()
+        store.update(subscription_profile="work")
+        self.after_login = lambda: store.update(subscription_profile="personal")
+        self.assertEqual(self.run_setup("claude-code"), 1)
+        self.assertTrue((self.data / "auth/claude/work/.credentials.json").is_file())
+        self.assertFalse((self.data / "agents/bin/claude").is_symlink())
+        self.assertEqual(store.resolve_config().subscription_profile, "personal")
+        self.assertEqual(store.resolve_config().name, "codex")
+
+    def test_setup_detects_a_newer_agent_choice_even_when_selecting_the_previous_agent(self) -> None:
+        store = HostConfigStore()
+        self.after_login = lambda: store.update(orchestrator="claude-code")
+        self.assertEqual(self.run_setup("codex"), 1)
+        self.assertEqual(store.resolve_config().name, "claude-code")
 
     def test_failed_install_or_unknown_agent_does_not_select_an_agent(self) -> None:
         with (
@@ -341,8 +397,6 @@ class CrossPlatformSetupScriptTests(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
     def test_posix_setup_script_syntax_and_mocked_flow(self) -> None:
-        import subprocess
-
         setup_sh = self.REPO_ROOT / "scripts" / "setup.sh"
         self.assertTrue(setup_sh.is_file())
         if shutil.which("sh") is None:
@@ -367,7 +421,8 @@ class CrossPlatformSetupScriptTests(unittest.TestCase):
             log_file = tmp_path / "docker.log"
             fake_docker = fake_bin / "docker"
             fake_docker.write_text(
-                f'#!/usr/bin/env sh\necho "$*" >> "{log_file}"\nexit 0\n',
+                f'#!/usr/bin/env sh\necho "$*" >> "{log_file}"\n'
+                'case " $* " in *" agent-setup "*) exit "${FIXTURE_AGENT_STATUS:-0}";; esac\nexit 0\n',
                 encoding="utf-8",
             )
             fake_docker.chmod(0o755)
@@ -405,9 +460,32 @@ class CrossPlatformSetupScriptTests(unittest.TestCase):
             self.assertIn("compose version", logged)
             self.assertIn("pull", logged)
             self.assertIn("up -d", logged)
-            self.assertIn("setup-agent -- claude-code", logged)
+            self.assertIn("TVVOICE_AGENT=claude-code", logged)
             self.assertIn("compose run --rm tvvoice install-apk 192.0.2.55", logged)
-            self.assertLess(logged.index("setup-agent"), logged.index("install-apk"))
+            self.assertLess(logged.index("setup-agent"), logged.index("up -d"))
+            self.assertLess(logged.index("up -d"), logged.index("install-apk"))
+
+            for status in (17, 130, 42):
+                with self.subTest(agent_status=status):
+                    log_file.unlink()
+                    env["FIXTURE_AGENT_STATUS"] = str(status)
+                    result = subprocess.run(
+                        ["sh", str(setup_sh), "--dir", str(repo_copy), "--skip-tv", "--cpu"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        check=False,
+                    )
+                    calls = log_file.read_text(encoding="utf-8")
+                    if status == 42:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("predates guided agent setup", result.stdout)
+                        self.assertIn("up -d", calls)
+                    else:
+                        self.assertEqual(result.returncode, status)
+                        self.assertNotIn("predates guided agent setup", result.stdout)
+                        self.assertNotIn("up -d", calls)
 
     def test_windows_powershell_setup_script_has_expected_flags_and_parity(self) -> None:
         setup_ps1 = self.REPO_ROOT / "scripts" / "setup.ps1"

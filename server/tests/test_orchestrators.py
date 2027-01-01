@@ -8,7 +8,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from unittest import mock
 
@@ -63,6 +66,46 @@ class TestMultiOrchestratorSupport(unittest.TestCase):
             OrchestratorConfig.from_env(name="unknown-cli")
         with self.assertRaises(ValueError):
             create_orchestrator("unknown-cli")
+
+    def test_overlapping_config_writers_keep_independent_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "host_config.json"
+            cli = HostConfigStore(path)
+            tv = HostConfigStore(path)
+            staged = threading.Event()
+            release = threading.Event()
+            tv_started = threading.Event()
+            real_dump = json.dump
+
+            def pause_first_writer(value, handle, **options):
+                if value.get("orchestrator") == "claude-code" and not staged.is_set():
+                    staged.set()
+                    if not release.wait(5):
+                        self.fail("The setup writer was not released")
+                return real_dump(value, handle, **options)
+
+            def change_profile():
+                tv_started.set()
+                return tv.update(subscription_profile="work")
+
+            with (
+                mock.patch("orchestrators.json.dump", side_effect=pause_first_writer),
+                ThreadPoolExecutor() as pool,
+            ):
+                setup_write = pool.submit(cli.update, orchestrator="claude-code")
+                try:
+                    self.assertTrue(staged.wait(3))
+                    tv_write = pool.submit(change_profile)
+                    self.assertTrue(tv_started.wait(3))
+                    with self.assertRaises(FutureTimeout):
+                        tv_write.result(timeout=0.3)
+                finally:
+                    release.set()
+                setup_write.result(timeout=5)
+                tv_write.result(timeout=5)
+            config = cli.resolve_config()
+            self.assertEqual(config.name, "claude-code")
+            self.assertEqual(config.subscription_profile, "work")
 
     def test_host_config_store_persists_overrides_and_rejects_impossible_settings(self) -> None:
         with tempfile.TemporaryDirectory() as td:

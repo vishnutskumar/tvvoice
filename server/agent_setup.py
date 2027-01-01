@@ -8,9 +8,16 @@ import os
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
-from host_auth import DEVICE_LOGIN_COMMANDS, is_profile_signed_in, profile_dir
+from host_auth import (
+    DEVICE_LOGIN_COMMANDS,
+    is_profile_signed_in,
+    profile_auth_env,
+    profile_dir,
+    profile_has_api_key,
+)
 from orchestrators import (
     ORCHESTRATOR_SPECS,
     SPEC_BY_ID,
@@ -18,18 +25,17 @@ from orchestrators import (
     OrchestratorSpec,
     is_tool_installed,
     normalize_orchestrator_name,
-    resolve_profile_env,
 )
 
 
-def install_agent(spec: OrchestratorSpec, data_dir: Path) -> None:
+def install_agent(spec: OrchestratorSpec, data_dir: Path) -> Path | None:
     package = spec.npm_package
     if package is None:
         if not is_tool_installed(spec):
             raise ValueError(
                 f"Install {spec.display_name} separately and make {spec.binary} available on PATH."
             )
-        return
+        return None
 
     manifest = Path(__file__).with_name("package.json")
     versions_by_package = json.loads(manifest.read_text(encoding="utf-8"))["dependencies"]
@@ -85,34 +91,71 @@ def install_agent(spec: OrchestratorSpec, data_dir: Path) -> None:
                 if not has_binaries(destination):
                     raise
 
-    bin_dir = agents / "bin"
+    return destination / "bin"
+
+
+def publish_agent(spec: OrchestratorSpec, data_dir: Path, installed_bin: Path) -> None:
+    bin_dir = data_dir / "agents" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
+    binaries = [spec.npm_runtime[1], spec.binary] if spec.npm_runtime else [spec.binary]
     with tempfile.TemporaryDirectory(prefix=".link-", dir=bin_dir) as staging:
         for binary in binaries:
             link = Path(staging) / binary
-            link.symlink_to(destination / "bin" / binary)
+            link.symlink_to(installed_bin / binary)
             link.replace(bin_dir / binary)
 
 
-def sign_in(spec: OrchestratorSpec, profile: str) -> bool:
-    if is_profile_signed_in(spec.id, profile):
+AUTH_STATUS_COMMANDS = {
+    "codex": ["codex", "login", "status"],
+    "claude-code": ["claude", "auth", "status"],
+}
+
+
+def sign_in(spec: OrchestratorSpec, profile: str, installed_bin: Path | None) -> bool:
+    env = profile_auth_env(spec.id, profile)
+    env.update(BROWSER="true", NO_BROWSER="true")
+    if installed_bin is not None:
+        env["PATH"] = f"{installed_bin}{os.pathsep}{env.get('PATH', os.defpath)}"
+
+    def has_credentials() -> bool:
+        if profile_has_api_key(spec.id, profile):
+            return True
+        status_command = AUTH_STATUS_COMMANDS.get(spec.id)
+        if status_command is None:
+            return is_profile_signed_in(spec.id, profile)
+        try:
+            return (
+                subprocess.run(
+                    status_command,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                ).returncode
+                == 0
+            )
+        except subprocess.TimeoutExpired:
+            return False
+
+    if has_credentials():
         print(f"{spec.display_name} already has saved credentials for {profile}.", flush=True)
         return True
 
     command = DEVICE_LOGIN_COMMANDS.get(spec.id)
     if not command:
         print(
-            f"Save credentials for {spec.display_name} in TV Voice Settings and retry setup.", file=sys.stderr
+            f"Save credentials for {spec.display_name} in TV Voice Settings and retry setup.",
+            file=sys.stderr,
         )
         return False
 
     profile_dir(spec.id, profile).mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **resolve_profile_env(spec.id, profile), "BROWSER": "true", "NO_BROWSER": "true"}
     print(
         f"Sign in to {spec.display_name} using its prompts. If the agent opens a session, exit it when done.",
         flush=True,
     )
-    return subprocess.call(command, env=env) == 0
+    return subprocess.call(command, env=env) == 0 and has_credentials()
 
 
 def prompt_for_agent(default: str) -> str:
@@ -153,18 +196,25 @@ def main(argv: list[str], data_dir: Path) -> int:
     store = HostConfigStore()
     try:
         config = store.resolve_config()
-        selection = options.agent
+        selection = options.agent or os.environ.get("TVVOICE_AGENT")
         if selection is None and sys.stdin.isatty():
             selection = prompt_for_agent(config.name)
         agent = normalize_orchestrator_name(selection) if selection else config.name
         spec = SPEC_BY_ID[agent]
-        install_agent(spec, data_dir)
+        installed_bin = install_agent(spec, data_dir)
+        if command == "setup-agent" and not sign_in(spec, config.subscription_profile, installed_bin):
+            print("Agent sign-in did not complete. Run setup again to retry.", file=sys.stderr)
+            return 1
+        publish = partial(publish_agent, spec, data_dir, installed_bin) if installed_bin is not None else None
         if command == "setup-agent":
-            if not sign_in(spec, config.subscription_profile):
-                print("Agent sign-in did not complete. Run setup again to retry.", file=sys.stderr)
-                return 1
-            if agent != config.name:
-                store.update(orchestrator=agent, verify_runtime=True)
+            # The candidate is already executable. Publish it only after the selection check.
+            store.update(
+                orchestrator=agent,
+                expected_selection=(config.name, config.subscription_profile),
+                before_commit=publish,
+            )
+        elif publish is not None:
+            publish()
         print(f"{spec.display_name} is installed.", flush=True)
         return 0
     except KeyboardInterrupt:
