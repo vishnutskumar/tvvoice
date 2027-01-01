@@ -16,5 +16,5 @@
 <!-- BEGIN AUTO-INDEX -->
 ## Auto-Indexed Layout
 
-- **Files:** `android-apk-smoke.sh`, `check_no_pii.py`, `start-host.sh`, `sync_agents_md.py`
+- **Files:** `android-apk-smoke.sh`, `check_no_pii.py`, `setup.ps1`, `setup.sh`, `start-host.sh`, `sync_agents_md.py`
 <!-- END AUTO-INDEX -->
