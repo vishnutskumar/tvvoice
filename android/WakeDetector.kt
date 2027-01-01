@@ -18,7 +18,8 @@ internal interface WakeDetector : AutoCloseable {
         offset: Int,
         length: Int,
         metrics: PipelineMetrics?,
-        playbackActive: Boolean = false
+        playbackActive: Boolean = false,
+        sensitivity: WakeSensitivity = WakeSensitivity.BALANCED
     ): Match?
 
     /** Notifies the detector of an audio stream discontinuity (route change, pause, or drop). */

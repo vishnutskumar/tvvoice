@@ -3,6 +3,20 @@ package local.tvvoice
 import java.util.Locale
 import kotlin.math.roundToLong
 
+internal enum class WakeSensitivity(val id: String, val displayName: String, val subtitle: String) {
+    SENSITIVE("sensitive", "Sensitive", "Higher recall for soft, accented, or far-field voices"),
+    BALANCED("balanced", "Balanced", "Calibrated default for living rooms and TV playback"),
+    STRICT("strict", "Strict", "Fewer interruptions in loud rooms or busy playback");
+
+    companion object {
+        fun fromId(raw: String?): WakeSensitivity = when (raw?.trim()?.lowercase()) {
+            "sensitive" -> SENSITIVE
+            "strict" -> STRICT
+            else -> BALANCED
+        }
+    }
+}
+
 /**
  * Pure Kotlin (zero Android framework dependency) Single-Source-of-Truth wake decision policy.
  * Executed identically by both Android [VoskWakeDetector] and the JVM replay E2E test harness.
@@ -72,15 +86,37 @@ internal class WakeDecisionPolicy {
         words: List<WordToken>?,
         voskZeroSample: Long,
         hadStablePartial: Boolean,
-        playbackActive: Boolean = false
+        playbackActive: Boolean = false,
+        sensitivity: WakeSensitivity = WakeSensitivity.BALANCED
     ): Decision {
         if (words.isNullOrEmpty()) {
             return Decision(accepted = false, reason = "empty", endSec = -1.0)
         }
 
-        val minHeyConf = if (playbackActive) 0.72 else 0.35
-        val minTvConf = if (playbackActive) 0.88 else 0.65
-        val minSumConf = if (playbackActive) 1.65 else 1.15
+        val minHeyConf = when {
+            playbackActive && sensitivity == WakeSensitivity.STRICT -> 0.80
+            playbackActive && sensitivity == WakeSensitivity.SENSITIVE -> 0.62
+            playbackActive -> 0.72
+            sensitivity == WakeSensitivity.STRICT -> 0.50
+            sensitivity == WakeSensitivity.SENSITIVE -> 0.30
+            else -> 0.35
+        }
+        val minTvConf = when {
+            playbackActive && sensitivity == WakeSensitivity.STRICT -> 0.92
+            playbackActive && sensitivity == WakeSensitivity.SENSITIVE -> 0.82
+            playbackActive -> 0.88
+            sensitivity == WakeSensitivity.STRICT -> 0.68
+            sensitivity == WakeSensitivity.SENSITIVE -> 0.45
+            else -> 0.55
+        }
+        val minSumConf = when {
+            playbackActive && sensitivity == WakeSensitivity.STRICT -> 1.75
+            playbackActive && sensitivity == WakeSensitivity.SENSITIVE -> 1.50
+            playbackActive -> 1.65
+            sensitivity == WakeSensitivity.STRICT -> 1.25
+            sensitivity == WakeSensitivity.SENSITIVE -> 1.10
+            else -> 1.15
+        }
 
         for (i in 0 until words.size - 1) {
             val hey = words[i]
@@ -113,8 +149,20 @@ internal class WakeDecisionPolicy {
                 }
             }
 
+            // In quiet rooms (no playback), allow high-confidence "hey" + slightly softer "tv"
+            // (e.g. conf=1.00/0.48) when total confidence is strong.
+            val strongQuietHeyOverride =
+                !playbackActive &&
+                    sensitivity != WakeSensitivity.STRICT &&
+                    hey.conf >= 0.90 &&
+                    tv.conf >= 0.45 &&
+                    (hey.conf + tv.conf) >= 1.35
+
             return if (tvDur in 0.15..1.2 && gap in -0.05..0.55 &&
-                hey.conf >= minHeyConf && tv.conf >= minTvConf && (hey.conf + tv.conf) >= minSumConf
+                (
+                    (hey.conf >= minHeyConf && tv.conf >= minTvConf && (hey.conf + tv.conf) >= minSumConf) ||
+                        strongQuietHeyOverride
+                    )
             ) {
                 Decision(accepted = true, reason = "hey-tv", endSec = tv.endSec)
             } else {

@@ -138,6 +138,17 @@ internal sealed interface SettingsDialogState {
         SettingsDialogState
 
     data class Info(val title: String, val message: String, val monospace: Boolean = false) : SettingsDialogState
+
+    data class Calibration(
+        val title: String,
+        val detail: String,
+        val running: Boolean,
+        val statusBadge: String = "",
+        val voiceDetected: Boolean = false,
+        val progressFraction: Float = 0f,
+        val micLevelFraction: Float? = null,
+        val results: List<String> = emptyList()
+    ) : SettingsDialogState
 }
 
 internal data class SettingsUiState(
@@ -214,6 +225,16 @@ internal interface SettingsActions {
     fun onToggleHandsFreeWake(enabled: Boolean)
 
     fun onTogglePlaybackGuard(enabled: Boolean)
+
+    fun onRunMicCalibration()
+
+    fun onPickWakeSensitivity()
+
+    fun onPickMicGainTrim()
+
+    fun onPickMicCaptureSource()
+
+    fun onPickMicChannelMode()
 
     fun onToggleShareUiTree(enabled: Boolean)
 
@@ -842,6 +863,7 @@ private fun BackendModeSegment(
 @Composable
 private fun PrivacyPane(state: SettingsUiState, actions: SettingsActions) {
     val privacy = state.settings.privacy
+    val cal = state.settings.micCalibration
 
     SettingsSection(title = "On-Device Audio & Wake") {
         SettingsSwitchRow(
@@ -855,9 +877,68 @@ private fun PrivacyPane(state: SettingsUiState, actions: SettingsActions) {
         SettingsSwitchRow(
             icon = Lucide.Volume2,
             title = "Strict Playback False-Wake Guard",
-            subtitle = "Tightens wake confidence while video or music is playing",
+            subtitle = "Tightens wake confidence and rejects TV dialogue while media is playing",
             checked = privacy.playbackGuard,
             onCheckedChange = actions::onTogglePlaybackGuard
+        )
+    }
+
+    SettingsSection(title = "Microphone & Room Calibration") {
+        SettingsCommandRow(
+            icon = Lucide.AudioLines,
+            title = "Calibrate TV Mic & Room",
+            subtitle = cal.calibratedSummary.ifBlank {
+                "Probe TV audio sources, stereo channels, room noise, and couch voice"
+            },
+            badgeText = if (cal.calibratedSummary.isNotBlank()) "Calibrated" else "Run",
+            badgeOk = cal.calibratedSummary.isNotBlank(),
+            trailingIcon = Lucide.ChevronRight,
+            onClick = actions::onRunMicCalibration
+        )
+        HorizontalSeparator()
+        val sens = cal.wakeSensitivity()
+        SettingsValueRow(
+            icon = Lucide.SlidersHorizontal,
+            title = "Wake Sensitivity",
+            subtitle = sens.subtitle,
+            value = sens.displayName,
+            onClick = actions::onPickWakeSensitivity
+        )
+        HorizontalSeparator()
+        val trimLabel = when {
+            cal.gainTrimDb > 0 -> "+${cal.gainTrimDb} dB"
+            cal.gainTrimDb < 0 -> "${cal.gainTrimDb} dB"
+            else -> "0 dB (Default)"
+        }
+        SettingsValueRow(
+            icon = Lucide.Activity,
+            title = "Microphone Gain Trim",
+            subtitle = "Digital preamp sensitivity trim (applied live before wake & speech)",
+            value = trimLabel,
+            monoValue = true,
+            onClick = actions::onPickMicGainTrim
+        )
+        HorizontalSeparator()
+        val srcSpec = MicCaptureSource.fromId(cal.audioSourceId)
+        val srcValue = if (srcSpec == MicCaptureSource.AUTO) {
+            "Auto (${cal.effectiveSource().displayName})"
+        } else {
+            srcSpec.displayName
+        }
+        SettingsValueRow(
+            icon = Lucide.Cpu,
+            title = "Capture Profile (Android HAL)",
+            subtitle = srcSpec.subtitle,
+            value = srcValue,
+            onClick = actions::onPickMicCaptureSource
+        )
+        HorizontalSeparator()
+        SettingsValueRow(
+            icon = Lucide.Settings2,
+            title = "Stereo Mic Channel",
+            subtitle = "Choose best mic channel if one stereo channel is weak or phase-inverted",
+            value = MicCalibrationManager.channelLabel(cal.channelMode()),
+            onClick = actions::onPickMicChannelMode
         )
     }
 
@@ -1689,6 +1770,132 @@ private fun SettingsDialogHost(
                     ) {
                         Button(onClick = onDismiss, style = ButtonStyle.Primary) {
                             Text("Close")
+                        }
+                    }
+                }
+            }
+        }
+
+        is SettingsDialogState.Calibration -> {
+            AlertDialog(
+                visible = true,
+                onDismissRequest = { if (!dialog.running) onDismiss() },
+                modifier = Modifier.widthIn(min = 500.dp, max = 680.dp),
+                paneTitle = dialog.title
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = dialog.title,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Theme[colors][onPanelColor],
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (dialog.statusBadge.isNotBlank()) {
+                            Spacer(Modifier.width(12.dp))
+                            val ok = !dialog.running || dialog.voiceDetected
+                            StatusPill(
+                                label = dialog.statusBadge,
+                                bg = if (ok) AccentEmeraldBg else AccentAmberBg,
+                                fg = if (ok) AccentEmeraldFg else AccentAmberFg
+                            )
+                        }
+                    }
+                    Text(
+                        text = dialog.detail,
+                        fontSize = 14.sp,
+                        color = if (dialog.running) Theme[colors][onPanelColor] else AccentEmeraldFg
+                    )
+                    if (dialog.running) {
+                        dialog.micLevelFraction?.let { level ->
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "LIVE MICROPHONE LEVEL",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Theme[colors][mutedColor]
+                                    )
+                                    Text(
+                                        text = if (dialog.voiceDetected) "Voice heard" else "Waiting for speech…",
+                                        fontSize = 11.5.sp,
+                                        color = if (dialog.voiceDetected) AccentEmeraldFg else AccentAmberFg
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(14.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Theme[colors][backgroundColor])
+                                        .border(1.dp, Theme[colors][borderColor], RoundedCornerShape(999.dp))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(level.coerceIn(0.03f, 1.0f))
+                                            .height(14.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (dialog.voiceDetected) AccentEmeraldFg else AccentAmberFg)
+                                    )
+                                }
+                            }
+                        }
+                        if (dialog.progressFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Theme[colors][backgroundColor])
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(dialog.progressFraction.coerceIn(0.03f, 1.0f))
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Theme[colors][onPanelColor])
+                                )
+                            }
+                        } else {
+                            IndeterminateProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    if (dialog.results.isNotEmpty()) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(Theme[shapes][mediumShape])
+                                .background(Theme[colors][backgroundColor])
+                                .border(1.dp, Theme[colors][borderColor], Theme[shapes][mediumShape])
+                                .padding(14.dp)
+                        ) {
+                            dialog.results.forEach { line ->
+                                Text(
+                                    text = line,
+                                    fontSize = 13.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Theme[colors][onPanelColor]
+                                )
+                            }
+                        }
+                    }
+                    if (!dialog.running) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Button(onClick = onDismiss, style = ButtonStyle.Primary) {
+                                Text("Done")
+                            }
                         }
                     }
                 }

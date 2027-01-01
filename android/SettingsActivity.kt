@@ -104,6 +104,16 @@ class SettingsActivity : ComponentActivity() {
 
         override fun onTogglePlaybackGuard(enabled: Boolean) = handleTogglePlaybackGuard(enabled)
 
+        override fun onRunMicCalibration() = handleRunMicCalibration()
+
+        override fun onPickWakeSensitivity() = handlePickWakeSensitivity()
+
+        override fun onPickMicGainTrim() = handlePickMicGainTrim()
+
+        override fun onPickMicCaptureSource() = handlePickMicCaptureSource()
+
+        override fun onPickMicChannelMode() = handlePickMicChannelMode()
+
         override fun onToggleShareUiTree(enabled: Boolean) = handleToggleShareUiTree(enabled)
 
         override fun onToggleShareScreenshots(enabled: Boolean) = handleToggleShareScreenshots(enabled)
@@ -733,6 +743,176 @@ class SettingsActivity : ComponentActivity() {
     private fun handleTogglePlaybackGuard(enabled: Boolean) {
         store.savePrivacy(store.load().privacy.copy(playbackGuard = enabled))
         refreshSystemState()
+    }
+
+    private fun handleRunMicCalibration() {
+        if (!microphoneGranted()) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+            return
+        }
+        showDialog(
+            SettingsDialogState.Calibration(
+                title = "Calibrating TV Microphone",
+                detail = "Preparing Android Audio HAL probe…",
+                running = true,
+                statusBadge = "Starting"
+            )
+        )
+        netExecutor.execute {
+            try {
+                val res = MicCalibrationManager.runGuidedCalibration(this) { prog ->
+                    runOnUiThread {
+                        uiState = uiState.copy(
+                            dialog = SettingsDialogState.Calibration(
+                                title = prog.title,
+                                detail = prog.detail,
+                                running = true,
+                                statusBadge = prog.statusBadge,
+                                voiceDetected = prog.voiceDetected,
+                                progressFraction = prog.progressFraction,
+                                micLevelFraction = prog.micLevelFraction
+                            )
+                        )
+                    }
+                }
+                runOnUiThread {
+                    refreshSystemState()
+                    uiState = uiState.copy(
+                        dialog = SettingsDialogState.Calibration(
+                            title = "Calibration Complete",
+                            detail = "Applied optimal microphone settings for your TV and room.",
+                            running = false,
+                            statusBadge = "Saved",
+                            voiceDetected = true,
+                            results = res.detailLines
+                        )
+                    )
+                }
+            } catch (err: Exception) {
+                runOnUiThread {
+                    uiState = uiState.copy(
+                        dialog = SettingsDialogState.Calibration(
+                            title = "Calibration Failed",
+                            detail = err.message ?: "Could not access built-in TV microphone.",
+                            running = false,
+                            statusBadge = "Error"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handlePickWakeSensitivity() {
+        val cal = store.loadMicCalibration()
+        showDialog(
+            SettingsDialogState.Picker(
+                title = "Wake Sensitivity",
+                subtitle = "Adjust how strictly \"Hey TV\" is confirmed (applied live)",
+                options = WakeSensitivity.entries.map { preset ->
+                    PickerOption(preset.id, preset.displayName, preset.subtitle, Lucide.SlidersHorizontal)
+                },
+                selectedId = cal.wakeSensitivity().id
+            ) { picked ->
+                store.saveMicCalibration(cal.copy(wakeSensitivityId = picked.id))
+                refreshSystemState()
+            }
+        )
+    }
+
+    private fun handlePickMicGainTrim() {
+        val cal = store.loadMicCalibration()
+        val presets = listOf(
+            PickerOption(
+                "-6",
+                "-6 dB · Close / Loud Mic",
+                "Reduces gain for hot mics or small rooms",
+                Lucide.AudioLines
+            ),
+            PickerOption("0", "0 dB · Default", "Standard adaptive speech conditioning", Lucide.AudioLines),
+            PickerOption(
+                "6",
+                "+6 dB · Far-Field Boost",
+                "Helps soft voices and larger living rooms",
+                Lucide.AudioLines
+            ),
+            PickerOption(
+                "12",
+                "+12 dB · Ultra-Quiet TV Mic",
+                "Maximum boost for quiet built-in TV mics",
+                Lucide.AudioLines
+            )
+        )
+        showDialog(
+            SettingsDialogState.Picker(
+                title = "Microphone Gain Trim",
+                subtitle = "Digital sensitivity trim applied live before wake and speech capture",
+                options = presets,
+                selectedId = cal.gainTrimDb.toString()
+            ) { picked ->
+                val db = picked.id.toIntOrNull() ?: 0
+                store.saveMicCalibration(cal.copy(gainTrimDb = db))
+                refreshSystemState()
+            }
+        )
+    }
+
+    private fun handlePickMicCaptureSource() {
+        val cal = store.loadMicCalibration()
+        showDialog(
+            SettingsDialogState.Picker(
+                title = "Capture Profile (Android HAL)",
+                subtitle = "Select which standard Android AudioSource TV Voice opens",
+                options = MicCaptureSource.entries.map { src ->
+                    PickerOption(src.id, src.displayName, src.subtitle, Lucide.Cpu)
+                },
+                selectedId = MicCaptureSource.fromId(cal.audioSourceId).id
+            ) { picked ->
+                store.saveMicCalibration(cal.copy(audioSourceId = picked.id))
+                refreshSystemState()
+            }
+        )
+    }
+
+    private fun handlePickMicChannelMode() {
+        val cal = store.loadMicCalibration()
+        val opts = listOf(
+            PickerOption(
+                FloatDecimator.ChannelMode.AVERAGE.id,
+                "Dual-Mic Stereo",
+                "Averages left & right mics (default)",
+                Lucide.Mic
+            ),
+            PickerOption(
+                FloatDecimator.ChannelMode.LEFT.id,
+                "Left Mic Only",
+                "Use if the right channel is silent or noisy",
+                Lucide.Mic
+            ),
+            PickerOption(
+                FloatDecimator.ChannelMode.RIGHT.id,
+                "Right Mic Only",
+                "Use if the left channel is silent or noisy",
+                Lucide.Mic
+            ),
+            PickerOption(
+                FloatDecimator.ChannelMode.INVERT_RIGHT.id,
+                "Phase-Aligned Stereo",
+                "Inverts right channel when mics have opposite polarity",
+                Lucide.Mic
+            )
+        )
+        showDialog(
+            SettingsDialogState.Picker(
+                title = "Stereo Mic Channel",
+                subtitle = "Choose how 48 kHz stereo TV mics are combined before decimation",
+                options = opts,
+                selectedId = cal.channelMode().id
+            ) { picked ->
+                store.saveMicCalibration(cal.copy(channelModeId = picked.id))
+                refreshSystemState()
+            }
+        )
     }
 
     private fun handleToggleShareUiTree(enabled: Boolean) {

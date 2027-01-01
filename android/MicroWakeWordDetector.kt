@@ -49,7 +49,8 @@ internal class MicroWakeWordDetector(
         offset: Int,
         length: Int,
         metrics: PipelineMetrics?,
-        playbackActive: Boolean
+        playbackActive: Boolean,
+        sensitivity: WakeSensitivity
     ): WakeDetector.Match? {
         if (length <= 1 || handle == 0L) return null
         val samples = length / 2
@@ -70,17 +71,27 @@ internal class MicroWakeWordDetector(
                 m.heyOnlyPartials.incrementAndGet()
             }
         }
-        if (maxAvg >= probabilityCutoff) {
+        val sensitivityDelta = when (sensitivity) {
+            WakeSensitivity.SENSITIVE -> -0.05f
+            WakeSensitivity.BALANCED -> 0.0f
+            WakeSensitivity.STRICT -> 0.03f
+        }
+        val playbackDelta = if (playbackActive) 0.04f else 0.0f
+        val effectiveCutoff = (probabilityCutoff + sensitivityDelta + playbackDelta).coerceIn(0.60f, 0.99f)
+        if (maxAvg >= effectiveCutoff) {
             metrics?.wakePartials?.incrementAndGet()
             val endSample = firstSampleIndex + sampleOffsetScratch[0]
             Log.i(
                 "TVWake",
                 String.format(
                     Locale.US,
-                    "microWakeWord accepted (%s) avg=%.3f peak=%.3f endSample=%d",
+                    "microWakeWord accepted (%s) avg=%.3f peak=%.3f cutoff=%.2f pb=%b sens=%s endSample=%d",
                     assetName,
                     maxAvg,
                     peakProbScratch[0],
+                    effectiveCutoff,
+                    playbackActive,
+                    sensitivity.id,
                     endSample
                 )
             )
