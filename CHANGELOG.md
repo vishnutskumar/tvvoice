@@ -1,0 +1,14 @@
+# Changelog
+
+## [0.2.1](https://github.com/vishnutskumar/tvvoice/compare/v0.2.0...v0.2.1) (2027-01-01)
+
+
+### Features
+
+* add Docker TV installer, standalone mode, multi-CLI host, and hardened CI/release workflows ([5a0c88b](https://github.com/vishnutskumar/tvvoice/commit/5a0c88bfc53ee48498856ea0031424fb8c3a0c92))
+* Composables UI, unified autonomous steps, hardware accelerator auto-detect, and Gradle CI ([#5](https://github.com/vishnutskumar/tvvoice/issues/5)) ([c7701bf](https://github.com/vishnutskumar/tvvoice/commit/c7701bfddd219a0fb91188f6970015603d1a5363))
+
+
+### Bug Fixes
+
+* update existing release PR in place, gate Merge Gate to PRs, and block TV dialogue false wakes ([#6](https://github.com/vishnutskumar/tvvoice/issues/6)) ([e309c7a](https://github.com/vishnutskumar/tvvoice/commit/e309c7a15ddafb5cf45a78dd2f23f7429f50feb7))
