@@ -1,59 +1,52 @@
 ## Summary
 
-<!-- Concise explanation of what changed, why, and the user-visible impact. -->
+![Risk: unassessed](https://img.shields.io/badge/Risk-Unassessed-5b6571?style=flat)
 
-## Risk Classification
+<!-- Replace the unassessed badge with exactly one risk level. Use the highest applicable level.
+![Risk: low](https://img.shields.io/badge/Risk-Low-197942?style=flat)
+  Docs, tests, or formatting with no runtime impact.
+![Risk: medium](https://img.shields.io/badge/Risk-Medium-735600?style=flat)
+  Scoped UI, settings, CI, or host/app behavior with a clear fallback.
+![Risk: high](https://img.shields.io/badge/Risk-High-a44904?style=flat)
+  Auth, audio/wake, accessibility, Remote v2, shared state, or multi-step agent flows.
+![Risk: critical](https://img.shields.io/badge/Risk-Critical-b4232c?style=flat)
+  Security boundaries, TLS/Bearer auth, JNI contracts, or breaking protocol/schema changes.
+-->
 
-<!-- Check ONE overall risk level so reviewers can triage and focus immediately. -->
+<!-- Explain what changed, why, and what users will notice. Link the issue when applicable. -->
 
-- [ ] **Low** — Docs, tests, comments, or isolated formatting with zero runtime blast radius.
-- [ ] **Medium** — Scoped UI, settings, CI, or non-critical host/app feature with clean fallback.
-- [ ] **High** — Audio/wake DSP, Accessibility control, Remote v2 navigation, auth/Keystore, or multi-step agent loop.
-- [ ] **Critical** — Security boundary, TLS/Bearer auth, JNI binary contract, or breaking protocol/schema change.
+- **Risk and impact** — <!-- Why this level? What could break and who would be affected? -->
+- **Review focus** — <!-- Link the highest-risk file or path. -->
+- **Rollback** — <!-- Explain how to revert or recover. -->
 
-**Blast Radius & Reviewer Focus:**
-- **What could break:** <!-- e.g., Wake detection latency, TV focus navigation, Docker GPU fallback -->
-- **Key files to scrutinize first:** <!-- link top 1–3 highest-risk files -->
-- **Rollback plan:** <!-- e.g., revert commit / re-pin previous GHCR tag or APK -->
+## Architecture or flow
 
-## Architecture & Flow Diagram
-
-<!-- Required for any non-trivial code change: visualize affected components, state transitions, or data flow. -->
+<!-- For a non-trivial change, replace this Mermaid sketch with the actual changed components and relevant failure or retry paths. A state diagram or sequence diagram may be clearer for some changes. For a trivial change, remove the sketch and state why it is not applicable. -->
 
 ```mermaid
 flowchart LR
-  A["Input / Trigger"] --> B["Changed Component"] --> C["Verified Outcome"]
+    A["Entry point"] --> B["Changed behavior"]
+    B -->|Success| C["User-visible result"]
+    B -->|Failure| D["Recovery or retry"]
 ```
 
-## Affected Surfaces
+## Author verification
 
-- [ ] Android TV App (`android/` — Kotlin, UI, audio/wake, Accessibility, Standalone Harness)
-- [ ] Cross-Platform Host Server (`server/` — ASR, planner, orchestrators, LAN relay, `/config`, `/auth`)
-- [ ] Docker / Multi-Arch Container (`Dockerfile`, `docker-compose*.yml`)
-- [ ] Benchmarks / Replay E2E (`benchmarks/`, `e2e-kotlin/`)
-- [ ] CI / Release Automation (`.github/workflows/`)
-- [ ] Docs (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `REVIEW.md`)
+Follow [CONTRIBUTING.md](https://github.com/vishnutskumar/tvvoice/blob/main/CONTRIBUTING.md). Mark inapplicable checks with a reason and record the commands and results.
 
-## Architecture & Quality Checklist
+- [ ] Used a feature branch and kept pre-commit hooks enabled. Ran `prek run --all-files`.
+- [ ] Added or ran behavior-focused tests for the changed paths. Bug fixes include regression evidence.
+- [ ] Ran applicable server tests, Kotlin replay, APK builds, Docker checks, or benchmarks from the contribution guide.
+- [ ] For UI changes, attached before/after TV screenshots and checked remote focus and scrolling.
 
-- [ ] **SOLID & SSoT**: Respects modular interfaces (`VoiceTurnPipeline`, `SpeechTranscriber`, `TvAgentOrchestrator`, `LlmProvider`, `OrchestratorAdapter`) with no duplicated constants, schemas, or hardcoded TV app names.
-- [ ] **Zero Runtime ADB / Standard Android APIs**: No runtime ADB dependencies, root calls, or phone-only settings intents without `resolveActivity` + `frameworkpackagestubs` filtering.
-- [ ] **Privacy & Security**: Respects `PrivacyPolicy` gates; secrets stored in Android Keystore (`SecretStore`) with `FLAG_SECURE` on plaintext credential dialogs; host endpoints validate Bearer auth and return clear `422` errors on unsupported runtime configs.
-- [ ] **Zero PII**: No personal home paths (`/Users/...`, `/home/...`), private home LAN IPs, tokens, certificates, or personal audio recordings.
-- [ ] **CI Performance**: Any CI/workflow changes are path-filtered, cached, sharded, and parallelized.
-- [ ] **Performance (if touching Kotlin DSP/Audio)**: Zero per-frame allocations and zero `Intrinsics` in hot loops; JNI signatures unchanged or updated in lockstep.
-- [ ] **10-Foot TV UI (if touching Settings/Overlay)**: Uses Geist/Geist Mono + Lucide icons, adheres to the 4-state visual grammar (every focusable row performs a real action), uses `TvPickerDialog` for option selection, and verified via live TV screenshot (`adb screencap`) with no scroll clipping.
+<!-- Include exact test results and CI links. Distinguish source/model checks, mocked tests, and live-device runs. -->
 
-## Verification
+## Review
 
-<!-- Paste the exact commands run and their outcomes (keep source checks, formal/state checks, and live TV tests distinct). -->
+Use [REVIEW.md](https://github.com/vishnutskumar/tvvoice/blob/main/REVIEW.md) as the review checklist. Resolve blocker findings before merging.
 
-- [ ] `prek run --all-files`
-- [ ] `cd server && uv run --with numpy python3 -m unittest discover -s tests -v`
-- [ ] `python3 benchmarks/tv_harness_benchmark.py`
-- [ ] Android APK build (`cd android && ./build.sh`) / Kotlin replay E2E (if applicable)
-- [ ] Live Android TV / Docker verification (if applicable)
-
-### Screenshots (Required for UI Changes)
-
-<!-- Attach before/after TV screenshots (`adb exec-out screencap -p`) if UI changed. -->
+- [ ] Architecture preserves existing boundaries, one source of truth, and required platform behavior.
+- [ ] Privacy, credential handling, and input validation meet the applicable requirements.
+- [ ] State changes handle cancellations, retries, concurrent writes, and recovery where applicable.
+- [ ] Reviewed impact on TV focus, DSP performance, or CI efficiency where applicable.
+- [ ] Risk, rollback, and verification match the diff, and Merge Gate passed.
