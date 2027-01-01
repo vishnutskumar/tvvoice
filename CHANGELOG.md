@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.1.0](https://github.com/vishnutskumar/tvvoice/compare/v1.0.0...v1.1.0) (2027-01-01)
+
+
+### Features
+
+* guide host agent setup and sign-in ([#18](https://github.com/vishnutskumar/tvvoice/issues/18)) ([862a520](https://github.com/vishnutskumar/tvvoice/commit/862a52063f56262998bbc4ba4f08ea7b01124d4c))
+
+
+### Bug Fixes
+
+* preserve running hosts during agent setup ([#22](https://github.com/vishnutskumar/tvvoice/issues/22)) ([dfa9de3](https://github.com/vishnutskumar/tvvoice/commit/dfa9de3d13a9c1b205f77fd8cd0d59c41dba65ac))
+
+
+### Documentation
+
+* add risk and review checks to the PR template ([#24](https://github.com/vishnutskumar/tvvoice/issues/24)) ([673c9e5](https://github.com/vishnutskumar/tvvoice/commit/673c9e504a027a6aac0fda317f46e199e8444151))
+
 ## [1.0.0](https://github.com/vishnutskumar/tvvoice/compare/v0.2.1...v1.0.0) (2027-01-01)
 
 
