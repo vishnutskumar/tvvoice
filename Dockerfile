@@ -2,9 +2,9 @@
 # Cross-platform TV Voice Host Container (linux/amd64, linux/arm64 — Linux, macOS, Windows, Raspberry Pi).
 # Automatically uses NVIDIA CUDA when a GPU is passed (docker-compose.gpu.yml), and falls back to CPU int8 otherwise.
 
-FROM node:22-slim AS node-runtime
+FROM node:26-slim AS node-runtime
 
-FROM python:3.12-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 ARG TARGETARCH
 # Pre-baked offline Whisper models. Defaults to both GPU (large-v3-turbo) and CPU (small.en) on amd64,
