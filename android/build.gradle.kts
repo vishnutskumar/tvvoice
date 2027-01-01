@@ -1,6 +1,6 @@
 plugins {
     id("com.android.application") version "9.5.3"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.4.0"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
 }
 
 layout.buildDirectory.set(file("../build/android"))
@@ -116,7 +116,7 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("com.composables:ui:0.2.0")
-    implementation("com.composables:icons-lucide:1.0.0")
-    implementation("com.alphacephei:vosk-android:0.3.47")
-    implementation("net.java.dev.jna:jna:5.13.0@aar")
+    implementation("com.composables:icons-lucide:1.1.0")
+    implementation("com.alphacephei:vosk-android:0.3.75")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 }

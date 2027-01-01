@@ -9,6 +9,8 @@
 
 ## Special Commands & Gotchas
 
+- Keep the hook’s Python formatting aligned with the Ruff version in `.pre-commit-config.yaml`.
+
 - **Shell syntax check**: `bash -n scripts/*.sh` (enforced by `prek` `shell-syntax` hook).
 - **Regenerate `AGENTS.md` indexes**: `python3 scripts/sync_agents_md.py` (`--no-llm` / `TVVOICE_AGENTS_LLM=0` for deterministic-only, `TVVOICE_AGENTS_CLI=claude` to prefer a specific CLI, `--check` for read-only verification).
 - **Use `TVVOICE_FORCE_CPU=1 ./scripts/start-host.sh`** to force CPU-only Docker startup.

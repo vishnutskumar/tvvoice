@@ -19,6 +19,10 @@ updates:
   - package-ecosystem: docker
     directory: "/"
     patterns: ["*"]
+    ignore:
+      # Advance the Python ABI separately after verifying the host's native wheels.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     multi-ecosystem-group: weekly-dependencies
 
   - package-ecosystem: pre-commit

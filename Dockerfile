@@ -2,7 +2,7 @@
 # Cross-platform TV Voice Host Container (linux/amd64, linux/arm64 — Linux, macOS, Windows, Raspberry Pi).
 # Automatically uses NVIDIA CUDA when a GPU is passed (docker-compose.gpu.yml), and falls back to CPU int8 otherwise.
 
-FROM node:22-slim AS node-runtime
+FROM node:26-slim AS node-runtime
 
 FROM python:3.12-slim AS runtime
 
@@ -28,7 +28,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TVVOICE_LANG=en
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssl git android-tools-adb \
+    && apt-get install -y --no-install-recommends ca-certificates openssl git android-tools-adb libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Bundle Node.js 22 + all major subscription agent CLIs inside the image so users can pick
