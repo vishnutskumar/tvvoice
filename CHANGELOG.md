@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/vishnutskumar/tvvoice/compare/v1.0.0...v1.1.0) (2027-01-01)
+
+
+### Features
+
+* guide host agent setup and sign-in ([#18](https://github.com/vishnutskumar/tvvoice/issues/18)) ([862a520](https://github.com/vishnutskumar/tvvoice/commit/862a52063f56262998bbc4ba4f08ea7b01124d4c))
+
 ## [1.0.0](https://github.com/vishnutskumar/tvvoice/compare/v0.2.1...v1.0.0) (2027-01-01)
 
 
