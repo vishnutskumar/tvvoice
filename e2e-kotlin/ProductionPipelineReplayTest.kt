@@ -204,6 +204,18 @@ object ProductionPipelineReplayTest {
             val okDuringPlayback =
                 policy.evaluateFinal(strongDirect, 0L, hadStablePartial = false, playbackActive = true)
             check(okDuringPlayback.accepted, "Playback-active mode should still accept clear direct Hey TV")
+
+            // Continuous YouTube/TV dialogue "[unk] [unk] [unk] hey tv" must NOT trigger during playback
+            val tvDialogueStream = listOf(
+                WakeDecisionPolicy.WordToken("[unk]", 0.00, 0.55, 1.00),
+                WakeDecisionPolicy.WordToken("[unk]", 0.58, 1.12, 1.00),
+                WakeDecisionPolicy.WordToken("[unk]", 1.15, 1.65, 1.00),
+                WakeDecisionPolicy.WordToken("hey", 1.70, 2.02, 0.90),
+                WakeDecisionPolicy.WordToken("tv", 2.06, 2.48, 0.98)
+            )
+            val rejectedDialogue =
+                policy.evaluateFinal(tvDialogueStream, 0L, hadStablePartial = true, playbackActive = true)
+            check(!rejectedDialogue.accepted, "Continuous TV dialogue [unk]..hey tv must be rejected during playback")
         }
 
         runTest("wake_policy_uses_acoustic_sample_gap_for_split_hey_tv_across_cumulative_timestamps") {

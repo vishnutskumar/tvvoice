@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -53,6 +54,8 @@ class WakeService : Service() {
     private var nextSampleIndex: Long = 0L
     private var captureThread: Thread? = null
     private var decoderThread: Thread? = null
+    private var cachedPlaybackGuard: Boolean = true
+    private var lastPlaybackGuardReadMs: Long = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -126,6 +129,19 @@ class WakeService : Service() {
         super.onDestroy()
     }
 
+    private fun isMediaPlaybackActive(): Boolean {
+        val am = getSystemService(AudioManager::class.java) ?: return false
+        if (am.isMusicActive) return true
+        return try {
+            am.activePlaybackConfigurations.any { cfg ->
+                val usage = cfg.audioAttributes.usage
+                usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
+            }
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
     /** Single permanent thread owning the native [WakeDetector] from creation through close(). */
     private fun runPermanentDecoder() {
         try {
@@ -153,9 +169,12 @@ class WakeService : Service() {
                             val ageMs = maxOf(0L, SystemClock.elapsedRealtime() - msg.enqueuedAtMs)
                             metrics.recordQueueAgeMs(ageMs)
 
-                            val playbackGuard = VoiceSettingsStore(this).load().privacy.playbackGuard
-                            val playbackActive = playbackGuard &&
-                                getSystemService(AudioManager::class.java)?.isMusicActive == true
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastPlaybackGuardReadMs >= 2000L) {
+                                cachedPlaybackGuard = VoiceSettingsStore(this).load().privacy.playbackGuard
+                                lastPlaybackGuardReadMs = nowMs
+                            }
+                            val playbackActive = cachedPlaybackGuard && isMediaPlaybackActive()
                             val match = detector.feed(
                                 msg.firstSample,
                                 msg.pcm,

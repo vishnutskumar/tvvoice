@@ -659,7 +659,7 @@ jobs:
       - android-release-artifacts
       - android-apk-smoke
       - docker-host-check
-    if: always()
+    if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Verify all required CI checks passed
