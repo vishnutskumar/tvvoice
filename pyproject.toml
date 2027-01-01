@@ -1,6 +1,6 @@
 [project]
 name = "tvvoice"
-version = "0.2.1"
+version = "0.2.2"
 description = "Local-wake far-field Android TV Voice Assistant with multi-orchestrator support"
 requires-python = ">=3.10"
 

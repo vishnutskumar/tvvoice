@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/vishnutskumar/tvvoice/compare/v0.2.1...v0.2.2) (2027-01-01)
+
+
+### Features
+
+* **android:** add guided TV mic calibration, flat-passband 31-tap FIR, and live sensitivity controls ([#8](https://github.com/vishnutskumar/tvvoice/issues/8)) ([cfa833a](https://github.com/vishnutskumar/tvvoice/commit/cfa833a2f3f01c33828eca493e7a843e1705a39a))
+
 ## [0.2.1](https://github.com/vishnutskumar/tvvoice/compare/v0.2.0...v0.2.1) (2027-01-01)
 
 
