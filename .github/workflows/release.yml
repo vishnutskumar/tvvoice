@@ -44,9 +44,7 @@ jobs:
             exit 0
           fi
           main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
-          open="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main" |
-            jq -r '[flatten[] | select(.head.ref | startswith("release/"))] | length')"
-          if [ "$main_sha" = "$GREEN_SHA" ] && [ "$open" -eq 0 ]; then
+          if [ "$main_sha" = "$GREEN_SHA" ]; then
             echo "prepare=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -72,16 +70,17 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-      - name: Open the release branch PR
-        if: steps.release_plan.outputs.prs_created == 'true'
+      - name: Open or update the release branch PR
+        if: steps.release_plan.outputs.pr != ''
         env:
           RELEASE_PLAN: ${{ steps.release_plan.outputs.pr }}
         shell: bash
         run: |
           set -euo pipefail
           number="$(jq -er '.number' <<< "$RELEASE_PLAN")"
-          plan="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid,title,body)"
+          plan="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid,headRefName,title,body)"
           head="$(jq -er .headRefOid <<< "$plan")"
+          title="$(jq -er .title <<< "$plan")"
           gh api "repos/$GITHUB_REPOSITORY/compare/$GREEN_SHA...$head" |
             jq -e --arg sha "$GREEN_SHA" '
               .merge_base_commit.sha == $sha and .behind_by == 0 and .ahead_by == 1 and
@@ -91,19 +90,33 @@ jobs:
             ' >/dev/null
           version="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$head" --jq .content |
             base64 -d | jq -er '.["."] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')"
-          branch="release/v$version"
-          existing="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:$branch" --jq '.[0].number // empty')"
-          if [ -z "$existing" ]; then
+          jq -r .body <<< "$plan" > "$RUNNER_TEMP/tvvoice-release-pr.md"
+
+          existing_json="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main" |
+            jq -c --arg repo "$GITHUB_REPOSITORY" '
+              flatten | map(select(.head.repo.full_name == $repo and (.head.ref | startswith("release/")))) | first // empty
+            ')"
+
+          if [ -n "$existing_json" ]; then
+            existing_num="$(jq -er '.number' <<< "$existing_json")"
+            existing_branch="$(jq -er '.head.ref' <<< "$existing_json")"
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$existing_branch" \
+              -f sha="$head" -F force=true --silent
+            gh pr edit "$existing_num" --repo "$GITHUB_REPOSITORY" \
+              --title "$title" --body-file "$RUNNER_TEMP/tvvoice-release-pr.md"
+          else
+            branch="release/v$version"
             if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --silent 2>/dev/null; then
-              test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)" = "$head"
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" \
+                -f sha="$head" -F force=true --silent
             else
-              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$head" --silent
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/heads/$branch" -f sha="$head" --silent
             fi
-            jq -r .body <<< "$plan" > "$RUNNER_TEMP/tvvoice-release-pr.md"
             gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-              --title "$(jq -er .title <<< "$plan")" --body-file "$RUNNER_TEMP/tvvoice-release-pr.md"
+              --title "$title" --body-file "$RUNNER_TEMP/tvvoice-release-pr.md"
           fi
-          gh pr close "$number" --repo "$GITHUB_REPOSITORY"
+          gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch || gh pr close "$number" --repo "$GITHUB_REPOSITORY"
 
   publish-release:
     name: Publish the GitHub Release for the green release merge

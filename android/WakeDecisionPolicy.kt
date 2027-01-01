@@ -78,17 +78,41 @@ internal class WakeDecisionPolicy {
             return Decision(accepted = false, reason = "empty", endSec = -1.0)
         }
 
-        val minHeyConf = if (playbackActive) 0.60 else 0.35
-        val minTvConf = if (playbackActive) 0.85 else 0.65
-        val minSumConf = if (playbackActive) 1.50 else 1.15
+        val minHeyConf = if (playbackActive) 0.72 else 0.35
+        val minTvConf = if (playbackActive) 0.88 else 0.65
+        val minSumConf = if (playbackActive) 1.65 else 1.15
 
         for (i in 0 until words.size - 1) {
             val hey = words[i]
             val tv = words[i + 1]
             if (hey.word != "hey" || tv.word != "tv") continue
+            val heyDur = hey.endSec - hey.startSec
             val tvDur = tv.endSec - tv.startSec
             val gap = tv.startSec - hey.endSec
             lastHeyEndSample = -1L
+
+            if (playbackActive) {
+                // Reject TV dialogue streams like "[unk] [unk] [unk] hey tv" or mid-sentence
+                // utterances where continuous speech immediately precedes "hey" without a pause.
+                val precedingUnks = (0 until i).count { words[it].word == "[unk]" }
+                val prevGap = if (i > 0) hey.startSec - words[i - 1].endSec else Double.POSITIVE_INFINITY
+                if (precedingUnks >= 2 || (i > 0 && prevGap < 0.20) || heyDur < 0.12) {
+                    return Decision(
+                        accepted = false,
+                        reason = String.format(
+                            Locale.US,
+                            "rejected-playback-dialogue(unks=%d,prevGap=%.2f,heyDur=%.2f,conf=%.2f/%.2f)",
+                            precedingUnks,
+                            if (prevGap.isFinite()) prevGap else -1.0,
+                            heyDur,
+                            hey.conf,
+                            tv.conf
+                        ),
+                        endSec = -1.0
+                    )
+                }
+            }
+
             return if (tvDur in 0.15..1.2 && gap in -0.05..0.55 &&
                 hey.conf >= minHeyConf && tv.conf >= minTvConf && (hey.conf + tv.conf) >= minSumConf
             ) {

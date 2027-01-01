@@ -133,7 +133,10 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
                 } else {
                     -1L
                 }
-                Log.i("TVWake", "Wake accepted ($source/${decision.reason}) text=\"$text\" endSample=$endSample")
+                Log.i(
+                    "TVWake",
+                    "Wake accepted ($source/${decision.reason}) pb=$playbackActive text=\"$text\" endSample=$endSample"
+                )
                 return WakeDetector.Match("$source:${decision.reason}", endSample)
             }
             if (decision.reason.startsWith("rejected")) {
