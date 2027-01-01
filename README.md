@@ -60,6 +60,9 @@ irm "$root/scripts/setup.ps1" | iex
 
 <img src="assets/setup-host-docker.gif" alt="Setup walkthrough showing the TV IP, Docker image pull, agent selection and sign-in, host startup, and TV pairing on the same LAN" width="820" />
 
+> [!IMPORTANT]
+> Rerun setup to upgrade an existing host. Keep its Docker data volume to retain installed agents, sign-ins, and TV pairings across reboots and container replacements.
+
 <details>
 <summary>Scripted setup and hardware options</summary>
 
@@ -92,9 +95,6 @@ docker compose run --rm tvvoice setup-agent claude-code
 ```
 
 Omit the agent ID to reopen the picker. Use `install-agent` to add an agent for later selection in **AI & Host → Host Agent Tool**.
-
-> [!IMPORTANT]
-> Rerun setup to upgrade an existing host. Keep its Docker data volume to retain installed agents, sign-ins, and TV pairings across reboots and container replacements.
 
 </details>
 
