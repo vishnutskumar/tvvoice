@@ -216,6 +216,33 @@ object ProductionPipelineReplayTest {
             val rejectedDialogue =
                 policy.evaluateFinal(tvDialogueStream, 0L, hadStablePartial = true, playbackActive = true)
             check(!rejectedDialogue.accepted, "Continuous TV dialogue [unk]..hey tv must be rejected during playback")
+
+            // Quiet room high-confidence "hey" + softer "tv" (1.00 / 0.48) must wake in Balanced & Sensitive,
+            // while Strict requires higher confidence.
+            val strongHeySoftTv = listOf(
+                WakeDecisionPolicy.WordToken("hey", 0.0, 0.35, 1.00),
+                WakeDecisionPolicy.WordToken("tv", 0.41, 0.86, 0.48)
+            )
+            check(
+                policy.evaluateFinal(
+                    strongHeySoftTv,
+                    0L,
+                    false,
+                    playbackActive = false,
+                    sensitivity = WakeSensitivity.BALANCED
+                ).accepted,
+                "Balanced quiet-room mode should accept strong hey=1.00 + tv=0.48"
+            )
+            check(
+                !policy.evaluateFinal(
+                    strongHeySoftTv,
+                    0L,
+                    false,
+                    playbackActive = false,
+                    sensitivity = WakeSensitivity.STRICT
+                ).accepted,
+                "Strict mode should reject tv=0.48"
+            )
         }
 
         runTest("wake_policy_uses_acoustic_sample_gap_for_split_hey_tv_across_cumulative_timestamps") {
@@ -396,7 +423,7 @@ object ProductionPipelineReplayTest {
             check(buf.currentMode(3500L) == ContinuousHandoffBuffer.Mode.WAKE, "Detach must return immediately to WAKE")
         }
 
-        runTest("frontend_linear_mode_preserves_exact_scaling_without_agc_pumping") {
+        runTest("frontend_linear_mode_and_gain_trim_preserve_scaling") {
             val fe = AudioFrontend(builtIn = true)
             val warm = synthSine(440.0, 10.0, 1600)
             fe.processLinear(warm, 0, warm, 0, warm.size, 256.0)
@@ -406,9 +433,39 @@ object ProductionPipelineReplayTest {
             fe.processLinear(louder, 0, louder, 0, louder.size, 256.0)
             val ratio = pcmRms(louder) / pcmRms(quiet)
             check(ratio in 1.92..2.08, "Linear mode must preserve 2.0x amplitude ratio, got $ratio")
+
+            // Float linear path should preserve exact 2.0x ratio even for sub-LSB signals
+            val feFloat = AudioFrontend(builtIn = true)
+            val fQuiet = DoubleArray(1600) { i -> 0.5 * sin(2.0 * PI * 440.0 * i / 16000.0) }
+            val fLoud = DoubleArray(1600) { i -> 1.0 * sin(2.0 * PI * 440.0 * i / 16000.0) }
+            val dstWarm = ByteArray(3200)
+            val dstQuiet = ByteArray(3200)
+            val dstLoud = ByteArray(3200)
+            feFloat.processFloatLinear(fQuiet, 1600, dstWarm, 0, 512.0)
+            feFloat.processFloatLinear(fQuiet, 1600, dstQuiet, 0, 512.0)
+            feFloat.processFloatLinear(fLoud, 1600, dstLoud, 0, 512.0)
+            val fRatio = pcmRms(dstLoud) / pcmRms(dstQuiet)
+            check(fRatio in 1.92..2.08, "Float linear mode must preserve 2.0x ratio, got $fRatio")
+
+            // Positive gainTrimDb (+6 dB) should roughly double output RMS for fixed quiet input
+            val feZero = AudioFrontend(builtIn = true).apply { setGainTrimDb(0.0) }
+            val feBoost = AudioFrontend(builtIn = true).apply { setGainTrimDb(6.0) }
+            val trimWarm = DoubleArray(1600) { i -> 1.2 * sin(2.0 * PI * 440.0 * i / 16000.0) }
+            var rmsZero = 0.0
+            var rmsBoost = 0.0
+            val outA = ByteArray(3200)
+            val outB = ByteArray(3200)
+            repeat(20) {
+                feZero.processFloat(trimWarm, 1600, outA, 0)
+                feBoost.processFloat(trimWarm, 1600, outB, 0)
+                rmsZero = pcmRms(outA)
+                rmsBoost = pcmRms(outB)
+            }
+            val boostRatio = rmsBoost / rmsZero
+            check(boostRatio in 1.75..2.25, "+6 dB gainTrimDb should ~2x target RMS, got ratio=$boostRatio")
         }
 
-        runTest("float_decimator_preserves_sub_lsb_speech_and_attenuates_aliasing") {
+        runTest("float_decimator_preserves_6khz_consonants_attenuates_aliasing_and_supports_channel_modes") {
             val dec = FloatDecimator()
             val stereoSubLsb = FloatArray(9600)
             for (f in 0 until 4800) {
@@ -420,9 +477,24 @@ object ProductionPipelineReplayTest {
             var n = dec.decimate48kTo16k(stereoSubLsb, stereoSubLsb.size, 2, out16k)
             check(n == 1600, "Expected 1600 decimated samples, got $n")
             var sum = 0.0
-            for (i in 20 until n) sum += out16k[i] * out16k[i]
-            val rms = sqrt(sum / (n - 20))
+            for (i in 40 until n) sum += out16k[i] * out16k[i]
+            val rms = sqrt(sum / (n - 40))
             check(rms in 0.18..0.24, "Sub-LSB 440 Hz tone must survive in float (expected ~0.212), got $rms")
+
+            // 6 kHz sibilant/consonant band ("t"/"s" in "tv") must stay flat (> -2.5 dB vs 440 Hz)
+            dec.reset()
+            val tone6k = FloatArray(9600)
+            for (f in 0 until 4800) {
+                val v = (0.5 * sin(2.0 * PI * 6000.0 * f / 48000.0)).toFloat()
+                tone6k[f * 2] = v
+                tone6k[f * 2 + 1] = v
+            }
+            n = dec.decimate48kTo16k(tone6k, tone6k.size, 2, out16k)
+            var sum6k = 0.0
+            for (i in 40 until n) sum6k += out16k[i] * out16k[i]
+            val rms6k = sqrt(sum6k / (n - 40))
+            val expected6k = 0.5 * 32768.0 / sqrt(2.0) // ~11585
+            check(rms6k > expected6k * 0.75, "6 kHz consonant band must stay within -2.5 dB, got $rms6k vs $expected6k")
 
             dec.reset()
             val aliasTone = FloatArray(9600)
@@ -433,9 +505,41 @@ object ProductionPipelineReplayTest {
             }
             n = dec.decimate48kTo16k(aliasTone, aliasTone.size, 2, out16k)
             var aliasSum = 0.0
-            for (i in 20 until n) aliasSum += out16k[i] * out16k[i]
-            val aliasRms = sqrt(aliasSum / (n - 20))
-            check(aliasRms < 150.0, "15 kHz alias tone must be attenuated >35 dB, got RMS=$aliasRms")
+            for (i in 40 until n) aliasSum += out16k[i] * out16k[i]
+            val aliasRms = sqrt(aliasSum / (n - 40))
+            check(aliasRms < 60.0, "15 kHz alias tone must be attenuated >45 dB, got RMS=$aliasRms")
+
+            // Stereo ChannelMode: phase-inverted stereo mics cancel in AVERAGE, recover cleanly in INVERT_RIGHT / LEFT
+            val invStereo = FloatArray(9600)
+            for (f in 0 until 4800) {
+                val v = (0.25 * sin(2.0 * PI * 500.0 * f / 48000.0)).toFloat()
+                invStereo[f * 2] = v
+                invStereo[f * 2 + 1] = -v
+            }
+            dec.reset()
+            n = dec.decimate48kTo16k(invStereo, invStereo.size, 2, out16k, FloatDecimator.ChannelMode.AVERAGE)
+            var avgCancel = 0.0
+            for (i in 40 until n) avgCancel += out16k[i] * out16k[i]
+            check(sqrt(avgCancel / (n - 40)) < 1.0, "Inverted stereo should cancel under AVERAGE")
+
+            dec.reset()
+            n = dec.decimate48kTo16k(invStereo, invStereo.size, 2, out16k, FloatDecimator.ChannelMode.INVERT_RIGHT)
+            var invRecover = 0.0
+            for (i in 40 until n) invRecover += out16k[i] * out16k[i]
+            val invRms = sqrt(invRecover / (n - 40))
+            check(invRms > 5000.0, "INVERT_RIGHT should recover full inverted-mic signal, got $invRms")
+
+            // Dead-channel recovery via LEFT/RIGHT
+            val rightOnly = FloatArray(9600)
+            for (f in 0 until 4800) {
+                rightOnly[f * 2] = 0f
+                rightOnly[f * 2 + 1] = (0.25 * sin(2.0 * PI * 500.0 * f / 48000.0)).toFloat()
+            }
+            dec.reset()
+            n = dec.decimate48kTo16k(rightOnly, rightOnly.size, 2, out16k, FloatDecimator.ChannelMode.RIGHT)
+            var rightSum = 0.0
+            for (i in 40 until n) rightSum += out16k[i] * out16k[i]
+            check(sqrt(rightSum / (n - 40)) > 5000.0, "RIGHT mode must isolate active right channel")
         }
 
         println("\nALL $passed PRODUCTION-PIPELINE REPLAY TESTS PASSED!")

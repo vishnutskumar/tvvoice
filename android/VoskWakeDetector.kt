@@ -43,7 +43,8 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
         offset: Int,
         length: Int,
         metrics: PipelineMetrics?,
-        playbackActive: Boolean
+        playbackActive: Boolean,
+        sensitivity: WakeSensitivity
     ): WakeDetector.Match? {
         if (length <= 1) return null
         val samples = length / 2
@@ -69,12 +70,16 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
             metrics?.naturalFinals?.incrementAndGet()
             val stable = policy.consumeStablePartialFlag()
             lastLoggedPartial = ""
-            return evaluateJson(decoder.result, "vosk-final", stable, playbackActive)
+            return evaluateJson(decoder.result, "vosk-final", stable, playbackActive, sensitivity)
         }
-        return checkPartial(metrics, playbackActive)
+        return checkPartial(metrics, playbackActive, sensitivity)
     }
 
-    private fun checkPartial(metrics: PipelineMetrics?, playbackActive: Boolean): WakeDetector.Match? {
+    private fun checkPartial(
+        metrics: PipelineMetrics?,
+        playbackActive: Boolean,
+        sensitivity: WakeSensitivity
+    ): WakeDetector.Match? {
         metrics?.partialCalls?.incrementAndGet()
         try {
             val partial = JSONObject(decoder.partialResult).optString("partial", "").trim()
@@ -96,7 +101,7 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
                 decoder.reset()
                 anchored = false
                 metrics?.resets?.incrementAndGet()
-                val match = evaluateJson(finalJson, "vosk-partial-verified", true, playbackActive)
+                val match = evaluateJson(finalJson, "vosk-partial-verified", true, playbackActive, sensitivity)
                 if (match != null) {
                     policy.reset()
                 } else {
@@ -116,7 +121,8 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
         rawJson: String?,
         source: String,
         hadStablePartial: Boolean,
-        playbackActive: Boolean
+        playbackActive: Boolean,
+        sensitivity: WakeSensitivity
     ): WakeDetector.Match? {
         if (rawJson.isNullOrEmpty()) return null
         try {
@@ -126,7 +132,7 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
                 Log.i("TVWake", "Result ($source): $text")
             }
             val tokens = parseTokens(obj.optJSONArray("result"))
-            val decision = policy.evaluateFinal(tokens, voskZeroSample, hadStablePartial, playbackActive)
+            val decision = policy.evaluateFinal(tokens, voskZeroSample, hadStablePartial, playbackActive, sensitivity)
             if (decision.accepted) {
                 val endSample = if (decision.endSec >= 0.0) {
                     voskZeroSample + (decision.endSec * 16000.0).roundToLong()
@@ -135,7 +141,7 @@ internal class VoskWakeDetector(context: Context) : WakeDetector {
                 }
                 Log.i(
                     "TVWake",
-                    "Wake accepted ($source/${decision.reason}) pb=$playbackActive text=\"$text\" endSample=$endSample"
+                    "Wake accepted ($source/${decision.reason}) pb=$playbackActive sens=${sensitivity.id} text=\"$text\" endSample=$endSample"
                 )
                 return WakeDetector.Match("$source:${decision.reason}", endSample)
             }

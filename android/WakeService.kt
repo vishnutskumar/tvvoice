@@ -55,7 +55,11 @@ class WakeService : Service() {
     private var captureThread: Thread? = null
     private var decoderThread: Thread? = null
     private var cachedPlaybackGuard: Boolean = true
-    private var lastPlaybackGuardReadMs: Long = 0L
+    private var cachedSensitivity: WakeSensitivity = WakeSensitivity.BALANCED
+    private var cachedChannelMode: FloatDecimator.ChannelMode = FloatDecimator.ChannelMode.AVERAGE
+    private var cachedGainTrimDb: Int = 0
+    private var cachedSourceId: String = MicCaptureSource.VOICE_RECOGNITION.id
+    private var lastSettingsRefreshMs: Long = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -129,6 +133,18 @@ class WakeService : Service() {
         super.onDestroy()
     }
 
+    private fun refreshCachedAudioSettingsIfNeeded(force: Boolean = false) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!force && nowMs - lastSettingsRefreshMs < 2000L) return
+        val loaded = VoiceSettingsStore(this).load()
+        cachedPlaybackGuard = loaded.privacy.playbackGuard
+        cachedSensitivity = loaded.micCalibration.wakeSensitivity()
+        cachedChannelMode = loaded.micCalibration.channelMode()
+        cachedGainTrimDb = loaded.micCalibration.gainTrimDb
+        cachedSourceId = loaded.micCalibration.effectiveSource().id
+        lastSettingsRefreshMs = nowMs
+    }
+
     private fun isMediaPlaybackActive(): Boolean {
         val am = getSystemService(AudioManager::class.java) ?: return false
         if (am.isMusicActive) return true
@@ -169,11 +185,7 @@ class WakeService : Service() {
                             val ageMs = maxOf(0L, SystemClock.elapsedRealtime() - msg.enqueuedAtMs)
                             metrics.recordQueueAgeMs(ageMs)
 
-                            val nowMs = SystemClock.elapsedRealtime()
-                            if (nowMs - lastPlaybackGuardReadMs >= 2000L) {
-                                cachedPlaybackGuard = VoiceSettingsStore(this).load().privacy.playbackGuard
-                                lastPlaybackGuardReadMs = nowMs
-                            }
+                            refreshCachedAudioSettingsIfNeeded()
                             val playbackActive = cachedPlaybackGuard && isMediaPlaybackActive()
                             val match = detector.feed(
                                 msg.firstSample,
@@ -181,7 +193,8 @@ class WakeService : Service() {
                                 0,
                                 msg.pcm.size,
                                 metrics,
-                                playbackActive
+                                playbackActive,
+                                cachedSensitivity
                             ) ?: continue
                             handleWakeMatch(msg, match)
                         }
@@ -273,7 +286,9 @@ class WakeService : Service() {
         var effects: CaptureProfileSelector.AttachedEffects? = null
         var useFloat48kStereo = false
         try {
-            val pair = openBestRecorder()
+            refreshCachedAudioSettingsIfNeeded(force = true)
+            val activeSource = MicCaptureSource.fromId(cachedSourceId)
+            val pair = openBestRecorder(activeSource)
             input = pair.first
             useFloat48kStereo = pair.second
             effects = CaptureProfileSelector.attachForRecord(input, "TVWake")
@@ -291,27 +306,36 @@ class WakeService : Service() {
             }
             Log.i(
                 "TVWake",
-                "Listening (continuous single-owner engine, mode=${if (useFloat48kStereo) "48kHz-stereo-FLOAT" else "16kHz-mono-PCM16"})"
+                "Listening (continuous single-owner engine, mode=${if (useFloat48kStereo) "48kHz-stereo-FLOAT" else "16kHz-mono-PCM16"}, src=${activeSource.id}, ch=${cachedChannelMode.id}, trim=${cachedGainTrimDb}dB, sens=${cachedSensitivity.id})"
             )
 
             val audio = ByteArray(BLOCK_BYTES)
             val floatBuf48k = if (useFloat48kStereo) FloatArray(9600) else null
             val decimated16k = if (useFloat48kStereo) DoubleArray(1600) else null
             val decimator = if (useFloat48kStereo) FloatDecimator() else null
-            val frontend = AudioFrontend(builtIn = true)
+            val frontend = AudioFrontend(builtIn = true).apply { setGainTrimDb(cachedGainTrimDb.toDouble()) }
             var badRoute = 0
             var blocks = 0
             var peakRaw = 0.0
             var wasRoutingToWake = true
 
             while (decoderAlive.get() && MicCoordinator.isWakeAttemptCurrent(serviceInstanceId, attempt)) {
+                refreshCachedAudioSettingsIfNeeded()
+                if (cachedSourceId != activeSource.id) {
+                    Log.i(
+                        "TVWake",
+                        "Capture source changed (${activeSource.id} -> $cachedSourceId); reopening recorder"
+                    )
+                    break
+                }
+                frontend.setGainTrimDb(cachedGainTrimDb.toDouble())
                 val samples: Int
                 val count: Int
                 if (useFloat48kStereo && floatBuf48k != null && decimated16k != null && decimator != null) {
                     val nFloats = input.read(floatBuf48k, 0, floatBuf48k.size, AudioRecord.READ_BLOCKING)
                     if (!MicCoordinator.isWakeAttemptCurrent(serviceInstanceId, attempt)) break
                     if (nFloats <= 0) throw IllegalStateException("Audio float read $nFloats")
-                    samples = decimator.decimate48kTo16k(floatBuf48k, nFloats, 2, decimated16k)
+                    samples = decimator.decimate48kTo16k(floatBuf48k, nFloats, 2, decimated16k, cachedChannelMode)
                     count = samples * 2
                 } else {
                     count = input.read(audio, 0, audio.size)
@@ -400,43 +424,53 @@ class WakeService : Service() {
      * Prefers native 48 kHz STEREO PCM_FLOAT via Android Audio HAL (full 24-bit/float ADC headroom
      * + dual-mic SNR gain), falling back to standard 16 kHz MONO PCM_16BIT on any device.
      */
-    private fun openBestRecorder(): Pair<AudioRecord, Boolean> {
+    private fun openBestRecorder(preferredSource: MicCaptureSource): Pair<AudioRecord, Boolean> {
+        val androidSrc = MicCalibrationManager.toAndroidAudioSource(preferredSource)
+        val candidateSources = if (androidSrc == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
+            intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        } else {
+            intArrayOf(androidSrc, MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        }
         val minFloatBuf = AudioRecord.getMinBufferSize(
             48000,
             AudioFormat.CHANNEL_IN_STEREO,
             AudioFormat.ENCODING_PCM_FLOAT
         )
         if (minFloatBuf > 0) {
-            runCatching {
-                val candidate = AudioRecord.Builder()
-                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setSampleRate(48000)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(maxOf(minFloatBuf * 2, 48000 * 2 * 4 / 2))
-                    .build()
-                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    return candidate to true
+            for (src in candidateSources) {
+                runCatching {
+                    val candidate = AudioRecord.Builder()
+                        .setAudioSource(src)
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setSampleRate(48000)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(maxOf(minFloatBuf * 2, 48000 * 2 * 4 / 2))
+                        .build()
+                    if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                        return candidate to true
+                    }
+                    candidate.release()
                 }
-                candidate.release()
             }
         }
-        val fallback = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            16000,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            32768
-        )
-        if (fallback.state != AudioRecord.STATE_INITIALIZED) {
+        for (src in candidateSources) {
+            val fallback = AudioRecord(
+                src,
+                16000,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                32768
+            )
+            if (fallback.state == AudioRecord.STATE_INITIALIZED) {
+                return fallback to false
+            }
             fallback.release()
-            throw IllegalStateException("AudioRecord failed to initialize")
         }
-        return fallback to false
+        throw IllegalStateException("AudioRecord failed to initialize")
     }
 
     private fun postDiscontinuity(attempt: Long, sampleIndex: Long) {

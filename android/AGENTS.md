@@ -21,5 +21,5 @@
 <!-- BEGIN AUTO-INDEX -->
 ## Auto-Indexed Layout
 
-- **Files:** `AccessibilityDpadExecutor.kt`, `AndroidManifest.xml`, `AppCapabilityRegistry.kt`, `AppExitController.kt`, `Assistant.kt`, `AudioFrame.kt`, `AudioFrontend.kt`, `AudioTimeline.kt`, `CaptureProfileSelector.kt`, `ContinuousHandoffBuffer.kt`, `FloatDecimator.kt`, `HostConfigClient.kt`, `HostSetupActivity.kt`, `LanTlsTrust.kt`, `LlmProvider.kt`, `MicCoordinator.kt`, `MicroVad.kt`, `MicroWakeNative.kt`, `MicroWakeWordDetector.kt`, `PipelineMetrics.kt`, `PlaybackFocusController.kt`, `Recognizer.kt`, `ScreenController.kt`, `SecretStore.kt`, `Sessions.kt`, … (+27 more)
+- **Files:** `AccessibilityDpadExecutor.kt`, `AndroidManifest.xml`, `AppCapabilityRegistry.kt`, `AppExitController.kt`, `Assistant.kt`, `AudioFrame.kt`, `AudioFrontend.kt`, `AudioTimeline.kt`, `CaptureProfileSelector.kt`, `ContinuousHandoffBuffer.kt`, `FloatDecimator.kt`, `HostConfigClient.kt`, `HostSetupActivity.kt`, `LanTlsTrust.kt`, `LlmProvider.kt`, `MicCalibrationManager.kt`, `MicCoordinator.kt`, `MicroVad.kt`, `MicroWakeNative.kt`, `MicroWakeWordDetector.kt`, `PipelineMetrics.kt`, `PlaybackFocusController.kt`, `Recognizer.kt`, `ScreenController.kt`, `SecretStore.kt`, … (+28 more)
 <!-- END AUTO-INDEX -->

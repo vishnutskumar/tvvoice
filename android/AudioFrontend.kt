@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -33,6 +34,7 @@ internal class AudioFrontend(private val builtIn: Boolean) {
     private var noiseRms: Double = 0.0
     private var speechRms: Double = 0.0
     private var gain: Double = 1.0
+    private var trimScale: Double = 1.0
     private var hpScratch: DoubleArray = DoubleArray(3200)
 
     init {
@@ -64,6 +66,12 @@ internal class AudioFrontend(private val builtIn: Boolean) {
     fun currentNoiseRms(): Double = noiseRms
 
     fun currentSpeechRms(): Double = speechRms
+
+    /** Sets user/calibrated digital sensitivity trim in dB (-6 dB to +12 dB; 0 dB = auto default). */
+    fun setGainTrimDb(trimDb: Double) {
+        val clamped = trimDb.coerceIn(MIN_TRIM_DB, MAX_TRIM_DB)
+        trimScale = 10.0.pow(clamped / 20.0)
+    }
 
     private fun clampGain(g: Double): Double = g.coerceIn(MIN_GAIN, maxGain)
 
@@ -170,8 +178,10 @@ internal class AudioFrontend(private val builtIn: Boolean) {
             }
         }
 
-        val desiredGain = clampGain(TARGET_SPEECH_RMS / maxOf(speechRms, maxOf(noiseRms * 3.0, 0.5)))
-        val noiseCapGain = clampGain(1300.0 / maxOf(noiseRms, 0.2))
+        val effectiveTargetRms = TARGET_SPEECH_RMS * trimScale
+        val effectiveNoiseCap = 1300.0 * trimScale
+        val desiredGain = clampGain(effectiveTargetRms / maxOf(speechRms, maxOf(noiseRms * 3.0, 0.5)))
+        val noiseCapGain = clampGain(effectiveNoiseCap / maxOf(noiseRms, 0.2))
         val targetGain = minOf(desiredGain, noiseCapGain)
         val peakSafeGain = if (peak > 0.0) clampGain(25000.0 / peak) else targetGain
         val safeTarget = minOf(targetGain, peakSafeGain)
@@ -252,6 +262,44 @@ internal class AudioFrontend(private val builtIn: Boolean) {
         return sqrt(energy / n)
     }
 
+    /**
+     * Float-input linear capture conditioning (90 Hz HPF + fixed calibrated gain, zero AGC/tanh).
+     * Preserves full floating-point precision through filtering and scaling before PCM16 output.
+     */
+    fun processFloatLinear(in16k: DoubleArray, n: Int, dst: ByteArray, dstOffset: Int, fixedGain: Double): Double {
+        if (n <= 0) return 0.0
+        val applied = clampGain(fixedGain * trimScale)
+        val lb0 = b0
+        val lb1 = b1
+        val lb2 = b2
+        val la1 = a1
+        val la2 = a2
+        var lx1 = x1
+        var lx2 = x2
+        var ly1 = y1
+        var ly2 = y2
+
+        var energy = 0.0
+        for (i in 0 until n) {
+            val x0 = in16k[i]
+            val y0 = lb0 * x0 + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2
+            lx2 = lx1
+            lx1 = x0
+            ly2 = ly1
+            ly1 = y0
+            energy += y0 * y0
+            val out = (y0 * applied).roundToInt().coerceIn(-32768, 32767)
+            val dIdx = dstOffset + i * 2
+            dst[dIdx] = out.toByte()
+            dst[dIdx + 1] = (out shr 8).toByte()
+        }
+        x1 = lx1
+        x2 = lx2
+        y1 = ly1
+        y2 = ly2
+        return sqrt(energy / n)
+    }
+
     /** Device-agnostic speech activity check relative to adaptive noise floor. */
     fun isLikelySpeech(rawRms: Double): Boolean {
         val minFloor = if (builtIn) 1.2 else 120.0
@@ -261,8 +309,10 @@ internal class AudioFrontend(private val builtIn: Boolean) {
     companion object {
         private const val TARGET_SPEECH_RMS: Double = 3276.8 // -20 dBFS on PCM16
         private const val MIN_GAIN: Double = 0.25
-        private const val MAX_GAIN_BUILTIN: Double = 600.0
+        private const val MAX_GAIN_BUILTIN: Double = 900.0
         private const val MAX_GAIN_EXTERNAL: Double = 16.0
+        private const val MIN_TRIM_DB: Double = -6.0
+        private const val MAX_TRIM_DB: Double = 12.0
         private const val SOFT_KNEE: Double = 24000.0
         private const val HEADROOM: Double = 32767.0 - SOFT_KNEE
     }

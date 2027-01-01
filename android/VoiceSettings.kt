@@ -33,6 +33,50 @@ internal sealed interface VoiceBackendConfig {
     ) : VoiceBackendConfig
 }
 
+internal enum class MicCaptureSource(val id: String, val displayName: String, val subtitle: String) {
+    AUTO("auto", "Auto (Calibrated)", "Uses best empirically calibrated Android AudioSource"),
+    VOICE_RECOGNITION("voice_recognition", "Voice Recognition", "Standard Android far-field speech recognition source"),
+    VOICE_COMMUNICATION("voice_communication", "Voice Communication", "Engages OEM hardware AEC/AGC when available"),
+    UNPROCESSED("unprocessed", "Unprocessed Raw", "Bypasses OEM DSP where Android HAL supports it"),
+    MIC("mic", "Standard Mic", "Generic microphone capture source fallback");
+
+    companion object {
+        fun fromId(raw: String?): MicCaptureSource = when (raw?.trim()?.lowercase()) {
+            "voice_recognition" -> VOICE_RECOGNITION
+            "voice_communication" -> VOICE_COMMUNICATION
+            "unprocessed" -> UNPROCESSED
+            "mic" -> MIC
+            else -> AUTO
+        }
+    }
+}
+
+internal data class MicCalibrationConfig(
+    val audioSourceId: String = MicCaptureSource.AUTO.id,
+    val calibratedSourceId: String = MicCaptureSource.VOICE_RECOGNITION.id,
+    val channelModeId: String = FloatDecimator.ChannelMode.AVERAGE.id,
+    val gainTrimDb: Int = 0,
+    val wakeSensitivityId: String = WakeSensitivity.BALANCED.id,
+    val calibratedNoiseRms: Float = 0f,
+    val calibratedSpeechRms: Float = 0f,
+    val calibratedSummary: String = ""
+) {
+    fun effectiveSource(): MicCaptureSource {
+        val chosen = MicCaptureSource.fromId(audioSourceId)
+        return if (chosen == MicCaptureSource.AUTO) {
+            MicCaptureSource.fromId(calibratedSourceId).let {
+                if (it == MicCaptureSource.AUTO) MicCaptureSource.VOICE_RECOGNITION else it
+            }
+        } else {
+            chosen
+        }
+    }
+
+    fun channelMode(): FloatDecimator.ChannelMode = FloatDecimator.ChannelMode.fromId(channelModeId)
+
+    fun wakeSensitivity(): WakeSensitivity = WakeSensitivity.fromId(wakeSensitivityId)
+}
+
 internal data class PrivacyPolicy(
     val handsFreeWake: Boolean = true,
     val playbackGuard: Boolean = true,
@@ -44,7 +88,8 @@ internal data class PrivacyPolicy(
 internal data class VoiceSettings(
     val backend: VoiceBackendConfig,
     val privacy: PrivacyPolicy,
-    val maxAgentSteps: Int = VoiceSettingsStore.DEFAULT_AGENT_STEPS
+    val maxAgentSteps: Int = VoiceSettingsStore.DEFAULT_AGENT_STEPS,
+    val micCalibration: MicCalibrationConfig = MicCalibrationConfig()
 )
 
 /**
@@ -76,7 +121,39 @@ internal class VoiceSettingsStore(context: Context) {
             shareScreenshots = prefs.getBoolean(KEY_SHARE_SCREENSHOTS, false),
             shareVideoFrames = prefs.getBoolean(KEY_SHARE_VIDEO, false)
         )
-        return VoiceSettings(backend = backend, privacy = privacy, maxAgentSteps = loadMaxAgentSteps())
+        return VoiceSettings(
+            backend = backend,
+            privacy = privacy,
+            maxAgentSteps = loadMaxAgentSteps(),
+            micCalibration = loadMicCalibration()
+        )
+    }
+
+    fun loadMicCalibration(): MicCalibrationConfig = MicCalibrationConfig(
+        audioSourceId = prefs.getString(KEY_MIC_AUDIO_SOURCE, MicCaptureSource.AUTO.id) ?: MicCaptureSource.AUTO.id,
+        calibratedSourceId = prefs.getString(KEY_MIC_CALIBRATED_SOURCE, MicCaptureSource.VOICE_RECOGNITION.id)
+            ?: MicCaptureSource.VOICE_RECOGNITION.id,
+        channelModeId = prefs.getString(KEY_MIC_CHANNEL_MODE, FloatDecimator.ChannelMode.AVERAGE.id)
+            ?: FloatDecimator.ChannelMode.AVERAGE.id,
+        gainTrimDb = prefs.getInt(KEY_MIC_GAIN_TRIM_DB, 0).coerceIn(-6, 12),
+        wakeSensitivityId = prefs.getString(KEY_WAKE_SENSITIVITY, WakeSensitivity.BALANCED.id)
+            ?: WakeSensitivity.BALANCED.id,
+        calibratedNoiseRms = prefs.getFloat(KEY_MIC_CAL_NOISE_RMS, 0f),
+        calibratedSpeechRms = prefs.getFloat(KEY_MIC_CAL_SPEECH_RMS, 0f),
+        calibratedSummary = prefs.getString(KEY_MIC_CAL_SUMMARY, "").orEmpty()
+    )
+
+    fun saveMicCalibration(cal: MicCalibrationConfig) {
+        prefs.edit()
+            .putString(KEY_MIC_AUDIO_SOURCE, cal.audioSourceId)
+            .putString(KEY_MIC_CALIBRATED_SOURCE, cal.calibratedSourceId)
+            .putString(KEY_MIC_CHANNEL_MODE, cal.channelModeId)
+            .putInt(KEY_MIC_GAIN_TRIM_DB, cal.gainTrimDb.coerceIn(-6, 12))
+            .putString(KEY_WAKE_SENSITIVITY, cal.wakeSensitivityId)
+            .putFloat(KEY_MIC_CAL_NOISE_RMS, cal.calibratedNoiseRms)
+            .putFloat(KEY_MIC_CAL_SPEECH_RMS, cal.calibratedSpeechRms)
+            .putString(KEY_MIC_CAL_SUMMARY, cal.calibratedSummary)
+            .apply()
     }
 
     fun loadMaxAgentSteps(): Int = prefs.getInt(KEY_MAX_AGENT_STEPS, DEFAULT_AGENT_STEPS).coerceIn(1, 8)
@@ -282,6 +359,14 @@ internal class VoiceSettingsStore(context: Context) {
         private const val KEY_SHARE_UI_TREE = "privacy_share_ui_tree"
         private const val KEY_SHARE_SCREENSHOTS = "privacy_share_screenshots"
         private const val KEY_SHARE_VIDEO = "privacy_share_video"
+        private const val KEY_MIC_AUDIO_SOURCE = "mic_audio_source"
+        private const val KEY_MIC_CALIBRATED_SOURCE = "mic_calibrated_source"
+        private const val KEY_MIC_CHANNEL_MODE = "mic_channel_mode"
+        private const val KEY_MIC_GAIN_TRIM_DB = "mic_gain_trim_db"
+        private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
+        private const val KEY_MIC_CAL_NOISE_RMS = "mic_cal_noise_rms"
+        private const val KEY_MIC_CAL_SPEECH_RMS = "mic_cal_speech_rms"
+        private const val KEY_MIC_CAL_SUMMARY = "mic_cal_summary"
 
         const val MODE_LAN_RELAY = "lan_relay"
         const val MODE_STANDALONE = "standalone_tv"
