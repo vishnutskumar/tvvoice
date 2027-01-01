@@ -265,5 +265,86 @@ class DockerApkInstallerTests(unittest.TestCase):
         )
 
 
+class CrossPlatformSetupScriptTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+
+    def test_posix_setup_script_syntax_and_mocked_flow(self) -> None:
+        import subprocess
+
+        setup_sh = self.REPO_ROOT / "scripts" / "setup.sh"
+        self.assertTrue(setup_sh.is_file())
+        if shutil.which("sh") is None:
+            self.skipTest("sh not available on this OS")
+
+        # Strict POSIX syntax check (works on dash/ash/sh/zsh/bash)
+        res = subprocess.run(["sh", "-n", str(setup_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # --help exits 0 without touching Docker
+        help_res = subprocess.run(
+            ["sh", str(setup_sh), "--help"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--tv <IP>", help_res.stdout)
+
+        # End-to-end mocked Docker run inside a local repo copy (avoids network)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            log_file = tmp_path / "docker.log"
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                f'#!/usr/bin/env sh\necho "$*" >> "{log_file}"\nexit 0\n',
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+
+            repo_copy = tmp_path / "repo"
+            (repo_copy / "scripts").mkdir(parents=True)
+            shutil.copy2(self.REPO_ROOT / "docker-compose.yml", repo_copy / "docker-compose.yml")
+            shutil.copy2(self.REPO_ROOT / "docker-compose.gpu.yml", repo_copy / "docker-compose.gpu.yml")
+            shutil.copy2(
+                self.REPO_ROOT / "scripts" / "start-host.sh", repo_copy / "scripts" / "start-host.sh"
+            )
+            (repo_copy / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+            run_res = subprocess.run(
+                ["sh", str(setup_sh), "--dir", str(repo_copy), "--cpu", "--tv", "192.0.2.55"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
+            logged = log_file.read_text(encoding="utf-8")
+            self.assertIn("compose version", logged)
+            self.assertIn("pull", logged)
+            self.assertIn("up -d", logged)
+            self.assertIn("compose run --rm tvvoice install-apk 192.0.2.55", logged)
+
+    def test_windows_powershell_setup_script_has_expected_flags_and_parity(self) -> None:
+        setup_ps1 = self.REPO_ROOT / "scripts" / "setup.ps1"
+        self.assertTrue(setup_ps1.is_file())
+        src = setup_ps1.read_text(encoding="utf-8")
+        for expected in (
+            "[string]$TvIp",
+            "[string]$Dir",
+            "[switch]$Cpu",
+            "[switch]$Build",
+            "[switch]$SkipTv",
+            "TVVOICE_TV_IP",
+            "TVVOICE_FORCE_CPU",
+            "docker-compose.yml",
+            "docker-compose.gpu.yml",
+            "install-apk",
+        ):
+            self.assertIn(expected, src)
+        self.assertEqual(src.count("{"), src.count("}"))
+        self.assertEqual(src.count("("), src.count(")"))
+
+
 if __name__ == "__main__":
     unittest.main()

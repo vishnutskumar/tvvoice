@@ -18,29 +18,27 @@ TV Voice supports ARM devices with Android API 30 or later, including Android TV
 
 ## Quick setup with Docker
 
-Connect your TV and Docker host to the same network. Docker runs on Linux, macOS, Windows, and Raspberry Pi.
+Connect your TV and Docker host to the same network. Docker runs on Linux, macOS, Windows, and Raspberry Pi (`amd64` and `arm64`). Enable network ADB on your TV and note its LAN IP (`<TV_LAN_IP>`) from TV Network settings.
 
-**1. Start the host.** Download the launcher and Compose files in a new directory and start the prebuilt image. `./start-host.sh` automatically passes through NVIDIA CUDA GPUs and Linux GPUs/NPUs (`/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) when present, and falls back cleanly to CPU otherwise.
+**1. Run the setup script.** Downloads the Compose files, auto-enables host GPUs/NPUs (NVIDIA CUDA, `/dev/dri`, `/dev/kfd`, `/dev/accel`, `/dev/rknpu`, `/dev/hailo0`) with automatic CPU fallback, starts the prebuilt multi-arch Docker host, and installs + pairs the right TV Voice APK on your TV.
 
-```sh
-mkdir tvvoice && cd tvvoice
-curl -fsSLO https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/docker-compose.yml
-curl -fsSLO https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/docker-compose.gpu.yml
-mkdir -p scripts && curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/start-host.sh -o scripts/start-host.sh
-chmod +x scripts/start-host.sh
-./scripts/start-host.sh pull
-./scripts/start-host.sh up -d
-```
-
-**2. Install from Docker.** Enable network ADB on the TV and find its LAN address in Network settings. Replace `<TV_LAN_IP>` with that address.
+**macOS, Linux, Raspberry Pi, or WSL:**
 
 ```sh
-docker compose run --rm tvvoice install-apk <TV_LAN_IP>
+curl -fsSL https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.sh | sh -s -- --tv <TV_LAN_IP>
 ```
 
-**3. Approve on the TV.** Choose **Allow** when Android asks about debugging. Docker keeps a compatible APK if it is already installed. Otherwise it selects, verifies, and installs the right APK. It then discovers the host and pairs TV Voice in **Local LAN Host** mode. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button. Choose **No** to review these settings later in **Bringup & Status**.
+**Windows (PowerShell):**
 
-**4. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent. Use **Sign In / Account** if that agent requires an account. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing. Run `docker compose run --rm tvvoice pair <TV_LAN_IP>` and enter the code displayed on the TV.
+```powershell
+$env:TVVOICE_TV_IP="<TV_LAN_IP>"; irm https://raw.githubusercontent.com/vishnutskumar/tvvoice/main/scripts/setup.ps1 | iex
+```
+
+*(Omit `--tv <TV_LAN_IP>` / `$env:TVVOICE_TV_IP` to enter the TV IP interactively or start the host only; add `--cpu` / `$env:TVVOICE_FORCE_CPU="1"` to force CPU mode.)*
+
+**2. Approve on the TV.** Choose **Allow** when Android asks about debugging. Docker keeps a compatible APK if it is already installed. Otherwise it selects, verifies, and installs the right APK. It then discovers the host and pairs TV Voice in **Local LAN Host** mode. Choose **Yes** to grant microphone and accessibility access and make TV Voice the default assistant for the remote’s Voice button. Choose **No** to review these settings later in **Bringup & Status**.
+
+**3. Finish setup.** Turn off ADB debugging and Developer options when the installer finishes. The saved host connection and approved Android settings survive a reboot. Open **AI & Host** to choose your transcription model and agent (use **Sign In / Account** if that agent requires an account), and run **Privacy & Wake → Calibrate TV Mic & Room** for hands-free **"Hey TV"** tuning. On Android 11–12, LAN-host D-pad navigation also needs Android TV Remote v2 pairing: run `docker compose run --rm tvvoice pair <TV_LAN_IP>` inside the `tvvoice` folder and enter the code displayed on the TV.
 
 <img src="assets/setup-host-docker.gif" alt="Docker setup from host startup through TV installation, ADB approval, automatic pairing, and permission and default assistant consent" width="820" />
 
